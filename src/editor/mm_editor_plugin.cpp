@@ -23,7 +23,6 @@ MMEditorPlugin::MMEditorPlugin() {
 }
 
 MMEditorPlugin::~MMEditorPlugin() {
-    remove_control_from_bottom_panel(_bottom_panel_button);
     remove_node_3d_gizmo_plugin(_gizmo_plugin);
     remove_control_from_bottom_panel(_editor);
     if (_gizmo_plugin.is_valid()) {

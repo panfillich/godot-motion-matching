@@ -67,6 +67,26 @@ public:
 
     AnimationMixer* get_animation_mixer() const;
 
+    // Capsule-authoritative movement (intent-query patch).
+    enum MovementSource {
+        MOVEMENT_SOURCE_BUILTIN = 0,
+        MOVEMENT_SOURCE_EXTERNAL = 1,
+    };
+    enum QuerySource {
+        QUERY_SOURCE_ACTUAL = 0,
+        QUERY_SOURCE_INTENT = 1,
+    };
+
+    // Desired trajectory supplied by an external provider (intent query).
+    void set_desired_trajectory(const TypedArray<Dictionary>& p_trajectory);
+    TypedArray<Dictionary> get_desired_trajectory() const;
+    void set_desired_trajectory_history(const TypedArray<Dictionary>& p_trajectory);
+    TypedArray<Dictionary> get_desired_trajectory_history() const;
+
+    Dictionary get_last_query_snapshot() const { return _last_query_snapshot; }
+    Vector3 get_last_root_motion_position() const { return _last_root_motion_position; }
+    Quaternion get_last_root_motion_rotation() const { return _last_root_motion_rotation; }
+
     // Trajectory
     GETSET(float, trajectory_delta_time, 0.5f);
     GETSET(float, history_delta_time, 0.5f);
@@ -84,6 +104,15 @@ public:
     GETSET(Skeleton3D*, skeleton);
     GETSET(AnimationTree*, animation_tree);
     GETSET(Ref<MMSynchronizer>, synchronizer);
+
+    // Capsule-authoritative intent query (intent-query patch).
+    GETSET(int, movement_source, MOVEMENT_SOURCE_BUILTIN);
+    GETSET(int, query_source, QUERY_SOURCE_ACTUAL);
+    GETSET(Transform3D, query_character_transform);
+    GETSET(Vector3, query_controller_velocity);
+    GETSET(bool, skeleton_follow_body, false);
+    GETSET(bool, apply_root_motion_to_skeleton, false);
+    GETSET(bool, synchronizer_enabled, false);
 
     // Debug
     GETSET(bool, emit_result_signal, false);
@@ -111,6 +140,9 @@ private:
     void _fill_query_input(MMQueryInput& input);
     void _update_query();
     void _apply_root_motion();
+    void _record_query_snapshot(const MMQueryInput& p_input);
+    void _capture_root_motion();
+    void _anchor_skeleton_to_body();
     void _update_synchronizer(double delta_t);
 
     // Skeleton State
@@ -130,6 +162,13 @@ private:
     std::vector<MMTrajectoryPoint> _trajectory;
     std::vector<MMTrajectoryPoint> _trajectory_history;
     CircularBuffer<MMTrajectoryPoint> _history_buffer{HISTORY_BUFFER_SIZE};
+
+    // Intent query supplied by an external provider.
+    std::vector<MMTrajectoryPoint> _desired_trajectory;
+    std::vector<MMTrajectoryPoint> _desired_trajectory_history;
+    Dictionary _last_query_snapshot;
+    Vector3 _last_root_motion_position;
+    Quaternion _last_root_motion_rotation;
 
     // Skeleton State
     SkeletonState _skeleton_state;

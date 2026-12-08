@@ -17,6 +17,7 @@
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/core/property_info.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <cstdint>
@@ -251,6 +252,19 @@ void MMCharacter::_fall_to_floor(MMTrajectoryPoint& point, float delta_t) {
 }
 
 void MMCharacter::_fill_query_input(MMQueryInput& input) {
+    if (query_source == QUERY_SOURCE_INTENT) {
+        // Capsule-authoritative intent query: the provider supplies the
+        // future-only trajectory; no actual body/root-motion history is read.
+        input.controller_velocity = query_controller_velocity;
+        input.trajectory = _desired_trajectory;
+        input.trajectory_history = _desired_trajectory_history;
+        input.controller_transform = query_character_transform;
+        input.character_transform = query_character_transform;
+        input.skeleton_state = _skeleton_state;
+        input.on_query_result = std::bind(&MMCharacter::_on_query_result, this, std::placeholders::_1);
+        return;
+    }
+
     input.controller_velocity = get_velocity();
     input.trajectory = get_trajectory();
     input.trajectory_history = get_trajectory_history();
@@ -260,12 +274,21 @@ void MMCharacter::_fill_query_input(MMQueryInput& input) {
     input.on_query_result = std::bind(&MMCharacter::_on_query_result, this, std::placeholders::_1);
 }
 
+void MMCharacter::_record_query_snapshot(const MMQueryInput& p_input) {
+    _last_query_snapshot.clear();
+    _last_query_snapshot.get_or_add("trajectory", trajectory_to_dict(p_input.trajectory));
+    _last_query_snapshot.get_or_add("trajectory_history", trajectory_to_dict(p_input.trajectory_history));
+    _last_query_snapshot.get_or_add("character_transform", p_input.character_transform);
+    _last_query_snapshot.get_or_add("controller_transform", p_input.controller_transform);
+    _last_query_snapshot.get_or_add("query_source", query_source);
+}
 void MMCharacter::_update_query() {
     // Fill query_input with data from the controller
     if (animation_tree) {
         Ref<MMQueryInput> query_input;
         query_input.instantiate();
         _fill_query_input(**query_input);
+        _record_query_snapshot(**query_input);
         for (const StringName& param : _mm_input_params) {
             animation_tree->set(param, query_input);
         }
@@ -281,6 +304,58 @@ void MMCharacter::_apply_root_motion() {
                                        .xform(animation_tree->get_root_motion_position());
 
     skeleton->set_global_position(skeleton->get_global_position() + movement_delta);
+}
+
+void MMCharacter::_capture_root_motion() {
+    if (!animation_tree) {
+        return;
+    }
+    _last_root_motion_position = animation_tree->get_root_motion_position();
+    _last_root_motion_rotation = animation_tree->get_root_motion_rotation();
+}
+
+// Re-anchor the top-level skeleton to the capsule (position + aim yaw, no
+// root-motion offset). This is a visual anchor: it never moves the body.
+void MMCharacter::_anchor_skeleton_to_body() {
+    if (!skeleton) {
+        return;
+    }
+    Transform3D body_transform = get_global_transform();
+    body_transform.basis = Basis(Vector3(0, 1, 0), get_rotation().y);
+    skeleton->set_global_transform(body_transform);
+}
+
+void MMCharacter::set_desired_trajectory(const TypedArray<Dictionary>& p_trajectory) {
+    _desired_trajectory.clear();
+    for (int i = 0; i < p_trajectory.size(); i++) {
+        Dictionary data = p_trajectory[i];
+        MMTrajectoryPoint point;
+        point.position = (Vector3)data.get("position", Vector3());
+        point.velocity = (Vector3)data.get("velocity", Vector3());
+        point.facing_angle = (float)data.get("facing", 0.0);
+        point.collision_state.on_floor = (bool)data.get("on_floor", true);
+        _desired_trajectory.push_back(point);
+    }
+}
+
+TypedArray<Dictionary> MMCharacter::get_desired_trajectory() const {
+    return trajectory_to_dict(_desired_trajectory);
+}
+
+void MMCharacter::set_desired_trajectory_history(const TypedArray<Dictionary>& p_trajectory) {
+    _desired_trajectory_history.clear();
+    for (int i = 0; i < p_trajectory.size(); i++) {
+        Dictionary data = p_trajectory[i];
+        MMTrajectoryPoint point;
+        point.position = (Vector3)data.get("position", Vector3());
+        point.velocity = (Vector3)data.get("velocity", Vector3());
+        point.facing_angle = (float)data.get("facing", 0.0);
+        _desired_trajectory_history.push_back(point);
+    }
+}
+
+TypedArray<Dictionary> MMCharacter::get_desired_trajectory_history() const {
+    return trajectory_to_dict(_desired_trajectory_history);
 }
 
 void MMCharacter::_update_synchronizer(double delta_t) {
@@ -355,10 +430,42 @@ void MMCharacter::_bind_methods() {
 
     ADD_SIGNAL(MethodInfo("on_query_result", PropertyInfo(Variant::DICTIONARY, "data")));
 
+    ClassDB::bind_method(D_METHOD("set_desired_trajectory", "trajectory"), &MMCharacter::set_desired_trajectory);
+    ClassDB::bind_method(D_METHOD("get_desired_trajectory"), &MMCharacter::get_desired_trajectory);
+    ClassDB::bind_method(D_METHOD("set_desired_trajectory_history", "trajectory"), &MMCharacter::set_desired_trajectory_history);
+    ClassDB::bind_method(D_METHOD("get_desired_trajectory_history"), &MMCharacter::get_desired_trajectory_history);
+    ClassDB::add_property(
+        get_class_static(),
+        PropertyInfo(Variant::ARRAY, "desired_trajectory", PROPERTY_HINT_ARRAY_TYPE, "Dictionary"),
+        "set_desired_trajectory",
+        "get_desired_trajectory");
+    ClassDB::add_property(
+        get_class_static(),
+        PropertyInfo(Variant::ARRAY, "desired_trajectory_history", PROPERTY_HINT_ARRAY_TYPE, "Dictionary"),
+        "set_desired_trajectory_history",
+        "get_desired_trajectory_history");
+    ClassDB::bind_method(D_METHOD("get_last_query_snapshot"), &MMCharacter::get_last_query_snapshot);
+    ClassDB::bind_method(D_METHOD("get_last_root_motion_position"), &MMCharacter::get_last_root_motion_position);
+    ClassDB::bind_method(D_METHOD("get_last_root_motion_rotation"), &MMCharacter::get_last_root_motion_rotation);
+
+    BIND_CONSTANT(MOVEMENT_SOURCE_BUILTIN);
+    BIND_CONSTANT(MOVEMENT_SOURCE_EXTERNAL);
+    BIND_CONSTANT(QUERY_SOURCE_ACTUAL);
+    BIND_CONSTANT(QUERY_SOURCE_INTENT);
+
     ADD_GROUP("Motion Matching", "");
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::OBJECT, skeleton, PROPERTY_HINT_NODE_TYPE, "Skeleton3D");
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::OBJECT, animation_tree, PROPERTY_HINT_NODE_TYPE, "AnimationTree");
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::OBJECT, synchronizer, PROPERTY_HINT_RESOURCE_TYPE, "MMSynchronizer");
+
+    ADD_GROUP("Capsule Authority", "");
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::INT, movement_source, PROPERTY_HINT_ENUM, "BUILTIN,EXTERNAL");
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::INT, query_source, PROPERTY_HINT_ENUM, "ACTUAL,INTENT");
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::TRANSFORM3D, query_character_transform);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::VECTOR3, query_controller_velocity);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, skeleton_follow_body);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, apply_root_motion_to_skeleton);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, synchronizer_enabled);
 
     ADD_GROUP("Movement", "");
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, halflife, PROPERTY_HINT_RANGE, "0.0,1.0,0.01,or_greater");
@@ -385,7 +492,11 @@ void MMCharacter::_notification(int p_what) {
         }
         double delta = get_physics_process_delta_time();
 
-        _update_character(delta);
+        // EXTERNAL movement: an external controller owns velocity and
+        // move_and_slide(); the addon must not move the body a second time.
+        if (movement_source == MOVEMENT_SOURCE_BUILTIN) {
+            _update_character(delta);
+        }
 
         if (!skeleton) {
             return;
@@ -393,11 +504,21 @@ void MMCharacter::_notification(int p_what) {
 
         _update_skeleton_state(delta);
 
+        _capture_root_motion();
+
+        if (skeleton_follow_body) {
+            _anchor_skeleton_to_body();
+        }
+
         _update_query();
 
-        _apply_root_motion();
+        if (apply_root_motion_to_skeleton) {
+            _apply_root_motion();
+        }
 
-        _update_synchronizer(delta);
+        if (synchronizer_enabled) {
+            _update_synchronizer(delta);
+        }
     } break;
     case NOTIFICATION_READY: {
         set_physics_process(true);

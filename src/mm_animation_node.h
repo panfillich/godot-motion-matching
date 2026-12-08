@@ -15,6 +15,17 @@ public:
     GETSET(StringName, library);
     GETSET(real_t, query_frequency, 2.0f)
     GETSET(real_t, transition_halflife, 0.1f)
+    GETSET(real_t, playback_scale, 1.0f)
+    // Zero-intent phase continuity: when the same clip is re-matched at a far
+    // time, keep playing the current phase instead of cross-fading to it.
+    GETSET(bool, phase_continuity, false)
+    // Class-change transition hysteresis (KI-018): a challenger of a different
+    // movement class must beat the current class's last query cost by this margin
+    // for this many consecutive queries. Same-class phase corrections and intent
+    // changes (sector/tier/start/stop) bypass the dwell.
+    GETSET(bool, class_change_hysteresis, true)
+    GETSET(real_t, class_change_cost_margin, 0.05f)
+    GETSET(int, class_change_dwell, 2)
     GETSET(float, velocity_change_threshold, 50.0f)
     GETSET(float, facing_change_threshold, 0.5f)
 
@@ -22,6 +33,13 @@ public:
     bool get_blending_enabled() const;
 
     void set_blending_enabled(bool value);
+
+    // Diagnostics + phase source: the clip the mixer is actually showing and its
+    // live playback time (the query time_match jitters and must not drive the
+    // foot-lock phase).
+    StringName get_current_animation_name() const { return _current_animation_info.name; }
+    double get_current_animation_time() const { return _current_animation_info.time; }
+    Dictionary get_debug_blend_state() const;
 
     virtual PackedFloat32Array _process_animation_node(const PackedFloat64Array& p_playback_info, bool p_test_only);
     virtual Array _get_parameter_list() const override;
@@ -37,6 +55,14 @@ protected:
 private:
     static Dictionary _output_to_dict(const MMQueryOutput& output);
     bool _should_force_query(const MMQueryInput* p_input, double p_delta_time) const;
+    // Movement class of a clip name: the suffix after `__` (empty if absent).
+    static String _animation_class(const String& p_animation);
+    // Idle/start/stop: a transitional take the hysteresis does not lock.
+    static bool _is_transitional_class(const String& p_animation);
+    // Steady intent velocity in the character/aim-local frame (trajectory tail).
+    Vector3 _intent_local_velocity(const MMQueryInput* p_input) const;
+    // True when the intent sector/tier started, stopped or changed between queries.
+    bool _intent_changed(const MMQueryInput* p_input) const;
     struct AnimationInfo {
         StringName name;
         double length = -1;
@@ -61,9 +87,16 @@ private:
 
     MMQueryOutput _last_query_output;
     float _time_since_last_query{0.f};
+    // Last query's class-change dwell progress and the intent it was evaluated for.
+    int _class_change_dwell_count{0};
+    Vector3 _query_intent_velocity;
+    bool _has_query_intent{false};
 
     Vector3 _prev_requested_velocity;
     float _prev_facing;
+    // Phase offset of the last returned (warped) time, so the query can compare
+    // against the unwarped playback phase.
+    double _last_warp_offset{0.0};
 };
 
 #endif // MM_ANIMATION_NODE_H
