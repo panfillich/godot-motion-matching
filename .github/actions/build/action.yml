@@ -110,5 +110,8 @@ runs:
       env:
         SCONS_CACHE: ${{ github.workspace }}/${{ inputs.gdextension-directory }}${{ inputs.scons-cache }}
       run: |
-        scons target=${{ inputs.build-target-type }} platform=${{ inputs.platform }} arch=${{ inputs.arch }} precision=${{ inputs.float-precision }}
+        # SCons defaults to a single job, which compiles godot-cpp's ~2200
+        # objects strictly serially. The hosted runner exposes 4 vCPUs; without
+        # -j the wall clock is dominated by that serialisation, not by the code.
+        scons -j4 target=${{ inputs.build-target-type }} platform=${{ inputs.platform }} arch=${{ inputs.arch }} precision=${{ inputs.float-precision }}
       working-directory: ${{ inputs.gdextension-directory }}
