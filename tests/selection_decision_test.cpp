@@ -1,0 +1,266 @@
+// Selection-decision contract (design D4/D5, spec `Selection decision coverage`).
+//
+// Each TEST_CASE pins one rule of mm_selection::decide and, where a threshold is
+// involved, its boundary on both sides. The suite must not encode the KI-023
+// defect ("start wins the run tier"): the gate is fed costs and asserts its
+// response, it never asserts which class the matcher should have picked.
+
+#include "vendor/doctest.h"
+
+#include "selection_decision.h"
+
+using namespace mm_selection;
+
+namespace {
+
+// A different-class challenger that wins on cost, with the dwell still unmet.
+DecisionInput different_class_input() {
+    DecisionInput input;
+    input.has_current_class = true;
+    input.is_same_class = false;
+    input.is_same_animation = false;
+    input.is_same_time = false;
+    input.incumbent_transitional = false;
+    input.challenger_transitional = false;
+    input.challenger_is_start = false;
+    input.moving_intent = true;
+    input.intent_changed = false;
+    input.hysteresis_enabled = true;
+    input.current_cost = 1.0f;
+    input.challenger_cost = 0.5f;
+    input.cost_margin = 0.05f;
+    input.dwell_count = 0;
+    input.dwell_required = 2;
+    return input;
+}
+
+} // namespace
+
+TEST_CASE("a first query without an incumbent transitions immediately") {
+    DecisionInput input = different_class_input();
+    input.has_current_class = false;
+    input.dwell_required = 100;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::ClassChange);
+}
+
+TEST_CASE("a same-class correction transitions without the class dwell") {
+    DecisionInput input = different_class_input();
+    input.is_same_class = true;
+    input.is_same_animation = false;
+    input.dwell_required = 100;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::PhaseCorrection);
+    CHECK(result.reason == Reason::PhaseCorrection);
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("phase continuity keeps the clip the query already chose") {
+    DecisionInput input = different_class_input();
+    input.is_same_class = true;
+    input.is_same_animation = true;
+    input.is_same_time = false;
+    input.phase_continuity = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("a same clip at a far time cross-fades when phase continuity is off") {
+    DecisionInput input = different_class_input();
+    input.is_same_class = true;
+    input.is_same_animation = true;
+    input.is_same_time = false;
+    input.phase_continuity = false;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::PhaseCorrection);
+}
+
+TEST_CASE("hysteresis is bypassed when it is disabled") {
+    DecisionInput input = different_class_input();
+    input.hysteresis_enabled = false;
+    input.dwell_required = 100;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+}
+
+TEST_CASE("the challenger must hold the margin for the whole dwell") {
+    DecisionInput input = different_class_input();
+    input.dwell_required = 3;
+
+    const DecisionResult first = decide(input);
+    CHECK(first.decision == Decision::Keep);
+    CHECK(first.reason == Reason::HysteresisDwell);
+    CHECK(first.dwell_count == 1);
+
+    input.dwell_count = first.dwell_count;
+    const DecisionResult second = decide(input);
+    CHECK(second.decision == Decision::Keep);
+    CHECK(second.dwell_count == 2);
+
+    input.dwell_count = second.dwell_count;
+    const DecisionResult third = decide(input);
+    CHECK(third.decision == Decision::Transition);
+    CHECK(third.reason == Reason::HysteresisSatisfied);
+    CHECK(third.dwell_count == 3);
+}
+
+TEST_CASE("a challenger that misses the margin resets the dwell") {
+    DecisionInput input = different_class_input();
+    input.challenger_cost = 0.99f; // needs < 0.95 to win the 5 % margin
+    input.dwell_count = 5;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("the margin boundary is exclusive") {
+    DecisionInput input = different_class_input();
+    input.dwell_required = 1;
+
+    input.challenger_cost = 0.9499f;
+    CHECK(decide(input).decision == Decision::Transition);
+
+    input.challenger_cost = 0.95f; // exactly current * (1 - margin)
+    input.dwell_count = 0;
+    CHECK(decide(input).decision == Decision::Keep);
+
+    input.challenger_cost = 0.9501f;
+    input.dwell_count = 0;
+    CHECK(decide(input).decision == Decision::Keep);
+}
+
+TEST_CASE("a zero incumbent cost counts as a win regardless of the margin") {
+    DecisionInput input = different_class_input();
+    input.current_cost = 0.0f;
+    input.challenger_cost = 100.0f;
+    input.dwell_required = 1;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+}
+
+TEST_CASE("an intent change bypasses the dwell immediately") {
+    DecisionInput input = different_class_input();
+    input.intent_changed = true;
+    input.dwell_required = 10;
+    input.dwell_count = 4;
+    input.challenger_cost = 5.0f; // would lose on cost; the bypass wins
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::IntentChangeBypass);
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("steady hold rejects a transitional challenger under moving intent") {
+    DecisionInput input = different_class_input();
+    input.challenger_transitional = true; // idle / start / stop
+    input.dwell_required = 1;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::SteadyHoldTransitionalChallenger);
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("an intent change lifts the steady hold") {
+    DecisionInput input = different_class_input();
+    input.challenger_transitional = true;
+    input.intent_changed = true;
+    input.dwell_required = 1;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+}
+
+TEST_CASE("a transitional incumbent does not lock a transitional challenger") {
+    DecisionInput input = different_class_input();
+    input.incumbent_transitional = true;
+    input.challenger_transitional = true;
+    input.dwell_required = 5;
+    input.dwell_count = 2;
+    input.challenger_cost = 9.0f; // loses on cost; the bypass wins anyway
+
+    // The steady hold cannot lock a transitional incumbent, and the hysteresis
+    // branch is skipped entirely by the transitional-incumbent bypass, so the
+    // challenger transitions and the dwell is left untouched.
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.dwell_count == 2);
+}
+
+TEST_CASE("zero intent rejects a start take") {
+    DecisionInput input = different_class_input();
+    input.moving_intent = false;
+    input.challenger_is_start = true;
+    input.dwell_required = 1;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::ZeroIntentStart);
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("zero intent still allows a non-start challenger") {
+    DecisionInput input = different_class_input();
+    input.moving_intent = false;
+    input.challenger_is_start = false;
+    input.dwell_required = 1;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+}
+
+TEST_CASE("a transitional incumbent is bypassed only under moving intent") {
+    DecisionInput input = different_class_input();
+    input.incumbent_transitional = true;
+    input.dwell_required = 10;
+    input.dwell_count = 3;
+
+    // Moving intent: the bypass skips the hysteresis branch and, importantly,
+    // leaves the dwell counter untouched.
+    const DecisionResult moving = decide(input);
+    CHECK(moving.decision == Decision::Transition);
+    CHECK(moving.dwell_count == 3);
+
+    // Zero intent: the idle hold keeps the gate, so the dwell applies.
+    input.moving_intent = false;
+    input.challenger_cost = 0.99f;
+    const DecisionResult still = decide(input);
+    CHECK(still.decision == Decision::Keep);
+    CHECK(still.dwell_count == 0);
+}
+
+TEST_CASE("a keep from the same-class path clears the dwell") {
+    DecisionInput input = different_class_input();
+    input.is_same_class = true;
+    input.is_same_animation = true;
+    input.is_same_time = true;
+    input.dwell_count = 7;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.dwell_count == 0);
+}

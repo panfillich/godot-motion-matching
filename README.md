@@ -9,6 +9,16 @@
 > `ai_shooter_v2` project. Upstream authorship and the MIT license are unchanged;
 > see `NOTICE.md` and `LICENSE.md`.
 
+### Tests
+
+`scons test` builds and runs the addon's engine-free unit tests: doctest 2.4.11
+(MIT), vendored at `tests/vendor/doctest.h` with SHA-256
+`44FAA038E9C3F9728EFBDA143748D01124EA0A27F4BF78F35A15D8FAB2E039FB`. The target
+covers `mm_selection::decide()` (the moving-selection gate) and
+`mm_intent::compute()` (the intent-change thresholds); it links no engine code,
+launches no Godot, writes only under `bin/tests/`, and exits non-zero on a failing
+expectation. The default template build is unaffected.
+
 [![Build GDExtension](https://github.com/GuilhermeGSousa/godot-motion-matching/actions/workflows/builds.yml/badge.svg?branch=master)](https://github.com/GuilhermeGSousa/godot-motion-matching/actions/workflows/builds.yml) [![Demo](https://img.shields.io/badge/Extension-Demo-blue)](https://github.com/GuilhermeGSousa/godot-motion-matching-demo)
 
 ![](https://github.com/GuilhermeGSousa/godot-motion-matching/blob/master/motion_matching_demo.gif)

@@ -77,3 +77,24 @@ copy = env.InstallAs("{}/bin/{}/{}lib{}".format(projectdir, env["platform"], fil
 
 default_args = [library, copy]
 Default(*default_args)
+
+# Unit tests (design D5): a doctest program over the two Godot-free units. It
+# links no engine code, launches no Godot and writes only under bin/tests/, so
+# the shipped DLL set and the default template build are untouched.
+# Run with `scons test`; the target is always executed (no up-to-date shortcut).
+test_env = env.Clone()
+test_env["LIBS"] = []
+test_env["LIBPATH"] = []
+test_env.Append(CPPPATH=["src/", "tests/vendor/", "godot-cpp/include/"])
+# The two units are also compiled into the extension, so the test objects get a
+# distinct target path: same source, different environment, no target collision.
+test_objects = [
+    test_env.Object("bin/tests/obj/selection_decision", "src/selection_decision.cpp"),
+    test_env.Object("bin/tests/obj/intent_delta", "src/intent_delta.cpp"),
+    test_env.Object("bin/tests/obj/test_main", "tests/test_main.cpp"),
+    test_env.Object("bin/tests/obj/selection_decision_test", "tests/selection_decision_test.cpp"),
+    test_env.Object("bin/tests/obj/intent_delta_test", "tests/intent_delta_test.cpp"),
+]
+test_program = test_env.Program("bin/tests/mm_tests", test_objects)
+test_run = test_env.Command("bin/tests/mm_tests.passed", test_program, test_program[0].abspath)
+Alias("test", test_run)
