@@ -57,6 +57,31 @@ jobs:
           path: |
             ${{ github.workspace }}/bin/**
 
+  # Engine-free unit tests (design D5/D6). No Godot binary is installed here,
+  # which is the point: the target must not need the engine.
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Set up Python 3.x
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Setup scons
+        shell: bash
+        run: |
+          python -m pip install scons==4.4.0
+          scons --version
+
+      - name: 🧪 Addon unit tests
+        shell: bash
+        run: scons test
+
   # Merges all the build artifacts together into a single godot-cpp-template artifact.
   # If you comment out this step, all the builds will be uploaded individually.
   merge:
