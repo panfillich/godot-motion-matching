@@ -1,0 +1,79 @@
+#ifndef MM_SELECTION_DECISION_H
+#define MM_SELECTION_DECISION_H
+
+// Godot-free decision gate (fork extraction, design D4).
+//
+// The moving-selection decision used to live inline in
+// MMAnimationNode::_process_animation_node, entangled with AnimationTree and the
+// mixer, so no unit test could reach it. This unit keeps the exact evaluation
+// order of that block:
+//
+//   1. phase-continuity same-time forcing;
+//   2. transitional-challenger steady-hold block;
+//   3. zero-intent start block;
+//   4. class hysteresis with the dwell counter and the transitional-incumbent
+//      bypass, including the original dwell-reset branch order.
+//
+// Nothing here includes a Godot header: the input and the result are POD, so the
+// test target builds without the engine.
+
+namespace mm_selection {
+
+enum class Decision {
+    Keep = 0,            // stay on the current clip
+    PhaseCorrection = 1, // same class, different time: transition without dwell
+    Transition = 2,      // different class: transition
+};
+
+// Why the gate returned its decision. Diagnostic only: the node treats
+// Keep as "do nothing" and both other values as "start a transition".
+enum class Reason {
+    None = 0,
+    PhaseCorrection,
+    ClassChange,
+    IntentChangeBypass,
+    HysteresisDwell,
+    HysteresisSatisfied,
+    SteadyHoldTransitionalChallenger,
+    ZeroIntentStart,
+};
+
+struct DecisionInput {
+    // Query result vs the last accepted query.
+    bool has_current_class = false;
+    bool is_same_class = false;
+    bool is_same_animation = false;
+    // Raw time proximity of the query time to the live phase, before the
+    // phase-continuity forcing is applied.
+    bool is_same_time = false;
+    bool phase_continuity = false;
+    // Class roles.
+    bool incumbent_transitional = false;
+    bool challenger_transitional = false;
+    bool challenger_is_start = false;
+    // Intent.
+    bool moving_intent = false;
+    bool intent_changed = false;
+    // Hysteresis configuration and state.
+    bool hysteresis_enabled = true;
+    float current_cost = 0.0f;
+    float challenger_cost = 0.0f;
+    float cost_margin = 0.05f;
+    int dwell_count = 0;
+    int dwell_required = 2;
+};
+
+struct DecisionResult {
+    Decision decision = Decision::Transition;
+    Reason reason = Reason::None;
+    // Dwell progress to store back: incremented, cleared or left untouched
+    // exactly as the original branches did.
+    int dwell_count = 0;
+};
+
+// Pure function: same inputs, same result, no globals, no engine.
+DecisionResult decide(const DecisionInput& p_input);
+
+} // namespace mm_selection
+
+#endif // MM_SELECTION_DECISION_H

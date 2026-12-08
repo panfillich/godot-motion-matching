@@ -3,6 +3,7 @@
 #include "editor/animation_tree_handler_plugin.h"
 #include "math/spring.hpp"
 #include "mm_query.h"
+#include "selection_decision.h"
 
 #include <godot_cpp/classes/animation.hpp>
 #include <godot_cpp/classes/animation_library.hpp>
@@ -96,70 +97,37 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     const bool is_same_class =
         has_current_class &&
         _animation_class(query_output.animation_match) == _animation_class(_last_query_output.animation_match);
-    bool is_same_time = _time_distance(_current_animation_info, query_output.time_match, unwarped_time) < QUERY_TIME_ERROR;
-    // Zero-intent phase continuity: the pose feature is demoted so the
-    // stationary trajectory decides the clip; a phase-independent time_match
-    // must not cross-fade the clip it already chose.
-    if (phase_continuity && is_same_animation) {
-        is_same_time = true;
-    }
-    bool should_transition = !is_same_animation || !is_same_time;
+    const double time_distance = _time_distance(_current_animation_info, query_output.time_match, unwarped_time);
+    const bool is_same_time = time_distance < QUERY_TIME_ERROR;
 
-    // A steady moving hold must not fall back to a transition take: once a
-    // steady class is established and the intent is unchanged, keep it even if
-    // an idle/start/stop clip wins the noisy cost comparison. A real intent
-    // change (including the stop release) bypasses this, and a zero intent must
-    // still be able to reach idle/stop.
-    const bool moving_intent = _query_intent_velocity.length() > INTENT_START_STOP_EPSILON;
-    const bool challenger_transitional = _is_transitional_class(query_output.animation_match);
-    if (should_transition && has_current_class && !is_same_class && challenger_transitional &&
-        !_is_transitional_class(_last_query_output.animation_match) && !intent_changed &&
-        moving_intent) {
-        should_transition = false;
-    }
+    // Decision gate (design D4): the moving-selection decision is a pure function
+    // over POD inputs, so a unit test can pin it without an AnimationTree or a
+    // mixer. The node keeps only the state it owns (the dwell counter) and the
+    // animation side effects below.
+    const String challenger_class = _animation_class(query_output.animation_match);
+    mm_selection::DecisionInput decision_input;
+    decision_input.has_current_class = has_current_class;
+    decision_input.is_same_class = is_same_class;
+    decision_input.is_same_animation = is_same_animation;
+    decision_input.is_same_time = is_same_time;
+    decision_input.phase_continuity = phase_continuity;
+    decision_input.incumbent_transitional = _is_transitional_class(_last_query_output.animation_match);
+    decision_input.challenger_transitional = _is_transitional_class(query_output.animation_match);
+    decision_input.challenger_is_start = challenger_class == "start";
+    decision_input.moving_intent = _query_intent_velocity.length() > INTENT_START_STOP_EPSILON;
+    decision_input.intent_changed = intent_changed;
+    decision_input.hysteresis_enabled = class_change_hysteresis;
+    decision_input.current_cost = _last_query_output.cost;
+    decision_input.challenger_cost = query_output.cost;
+    decision_input.cost_margin = class_change_cost_margin;
+    decision_input.dwell_count = _class_change_dwell_count;
+    decision_input.dwell_required = class_change_dwell;
 
-    // At zero intent a start-from-rest take must not replace a moving class: the
-    // capsule is decelerating or stopped, so the stop take or idle owns the
-    // pose. Selecting start here cross-fades through a large pelvis offset and
-    // reads as a fast 90 deg turn to the camera.
-    if (should_transition && has_current_class && !is_same_class && !moving_intent &&
-        _animation_class(query_output.animation_match) == "start") {
-        should_transition = false;
-    }
-
-    // Class-change hysteresis (KI-018): the pose feature can make the query flip
-    // between movement classes at a constant intent. Keep the selected class
-    // unless a challenger beats its last query cost by the configured margin for
-    // the configured dwell; same-class phase corrections and a real intent
-    // change bypass the dwell. A transitional incumbent is bypassed only while
-    // the intent is moving: at zero intent the idle hold keeps the gate (the idle
-    // bias must not let a moving clip take over once the capsule has stopped).
-    const bool incumbent_transitional =
-        _is_transitional_class(_last_query_output.animation_match);
-    if (should_transition && class_change_hysteresis && has_current_class && !is_same_class &&
-        !(incumbent_transitional && moving_intent)) {
-        if (intent_changed) {
-            _class_change_dwell_count = 0;
-        } else {
-            const float current_cost = _last_query_output.cost;
-            const bool challenger_wins =
-                current_cost <= 0.000001f ||
-                query_output.cost < current_cost * (1.0f - class_change_cost_margin);
-            if (challenger_wins) {
-                _class_change_dwell_count++;
-            } else {
-                _class_change_dwell_count = 0;
-            }
-            if (_class_change_dwell_count < class_change_dwell) {
-                should_transition = false;
-            }
-        }
-    } else if (!should_transition || is_same_class) {
-        _class_change_dwell_count = 0;
-    }
+    const mm_selection::DecisionResult decision = mm_selection::decide(decision_input);
+    _class_change_dwell_count = decision.dwell_count;
 
     // Play selected animation
-    if (should_transition) {
+    if (decision.decision != mm_selection::Decision::Keep) {
         const String animation_match = query_output.animation_match;
         const float time_match = query_output.time_match;
         if (!p_test_only) {
