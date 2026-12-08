@@ -1,6 +1,7 @@
 #include "mm_animation_node.h"
 
 #include "editor/animation_tree_handler_plugin.h"
+#include "intent_delta.h"
 #include "math/spring.hpp"
 #include "mm_query.h"
 #include "selection_decision.h"
@@ -13,12 +14,6 @@
 // Only play the matched animation if the matched time position
 // is QUERY_TIME_ERROR away from the current time
 constexpr float QUERY_TIME_ERROR = 0.05;
-// Intent-change bypass thresholds (KI-018): a start/stop, a sector change of
-// more than 20 degrees or a tier speed change of more than 15 % bypasses the
-// class-change dwell so a real intent change is never delayed.
-constexpr float INTENT_START_STOP_EPSILON = 0.05f;
-constexpr float INTENT_SECTOR_CHANGE_RADIANS = 0.34906585f;
-constexpr float INTENT_TIER_CHANGE_FRACTION = 0.15f;
 
 PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64Array& p_playback_info, bool p_test_only) {
     PackedFloat32Array default_result;
@@ -114,7 +109,7 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     decision_input.incumbent_transitional = _is_transitional_class(_last_query_output.animation_match);
     decision_input.challenger_transitional = _is_transitional_class(query_output.animation_match);
     decision_input.challenger_is_start = challenger_class == "start";
-    decision_input.moving_intent = _query_intent_velocity.length() > INTENT_START_STOP_EPSILON;
+    decision_input.moving_intent = _query_intent_velocity.length() > mm_intent::START_STOP_EPSILON;
     decision_input.intent_changed = intent_changed;
     decision_input.hysteresis_enabled = class_change_hysteresis;
     decision_input.current_cost = _last_query_output.cost;
@@ -170,27 +165,10 @@ Vector3 MMAnimationNode::_intent_local_velocity(const MMQueryInput* p_input) con
 }
 
 bool MMAnimationNode::_intent_changed(const MMQueryInput* p_input) const {
-    if (!_has_query_intent) {
-        return false;
-    }
+    // The threshold math lives in the Godot-free intent-delta unit; the node only
+    // supplies the aim-local velocity of this query and the previous one.
     const Vector3 current = _intent_local_velocity(p_input);
-    const float previous_speed = _query_intent_velocity.length();
-    const float current_speed = current.length();
-    const bool was_moving = previous_speed > INTENT_START_STOP_EPSILON;
-    const bool is_moving = current_speed > INTENT_START_STOP_EPSILON;
-    if (was_moving != is_moving) {
-        return true;
-    }
-    if (!is_moving) {
-        return false;
-    }
-    const float angle = _query_intent_velocity.normalized().angle_to(current.normalized());
-    if (angle > INTENT_SECTOR_CHANGE_RADIANS) {
-        return true;
-    }
-    const float tier_delta = previous_speed * INTENT_TIER_CHANGE_FRACTION;
-    const float threshold = tier_delta > INTENT_START_STOP_EPSILON ? tier_delta : INTENT_START_STOP_EPSILON;
-    return Math::abs(current_speed - previous_speed) > threshold;
+    return mm_intent::compute(_query_intent_velocity, current, _has_query_intent).changed;
 }
 
 void MMAnimationNode::_start_transition(const StringName p_animation, float p_time) {
