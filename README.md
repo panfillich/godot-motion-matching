@@ -1,4 +1,14 @@
 # Motion Matching for Godot 4.4
+
+> **This is a fork, and it is modified.** It is a copy of
+> [GuilhermeGSousa/godot-motion-matching](https://github.com/GuilhermeGSousa/godot-motion-matching)
+> by [Guilherme Sousa](https://github.com/GuilhermeGSousa), maintained at
+> [panfillich/godot-motion-matching](https://github.com/panfillich/godot-motion-matching).
+> It adds a capsule-authoritative character query and a moving-selection state
+> machine on top of upstream, and it is built as a pinned commit by the
+> `ai_shooter_v2` project. Upstream authorship and the MIT license are unchanged;
+> see `NOTICE.md` and `LICENSE.md`.
+
 [![Build GDExtension](https://github.com/GuilhermeGSousa/godot-motion-matching/actions/workflows/builds.yml/badge.svg?branch=master)](https://github.com/GuilhermeGSousa/godot-motion-matching/actions/workflows/builds.yml) [![Demo](https://img.shields.io/badge/Extension-Demo-blue)](https://github.com/GuilhermeGSousa/godot-motion-matching-demo)
 
 ![](https://github.com/GuilhermeGSousa/godot-motion-matching/blob/master/motion_matching_demo.gif)
