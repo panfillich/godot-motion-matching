@@ -35,6 +35,14 @@ public:
     std::vector<MMTrajectoryPoint> trajectory;
     std::vector<MMTrajectoryPoint> trajectory_history;
     SkeletonState skeleton_state;
+    // KI-023: while the intent is a steady moving hold (past the start handoff),
+    // the one-shot transition takes (non-looping start/stop clips) must not be
+    // selectable. Their long acceleration ramp contains a steady middle section
+    // whose future trajectory matches the straight intent trajectory better than
+    // the looping steady clip, so the matcher would hold the transition take
+    // instead of promoting to walk/run/sprint. When set, the library excludes
+    // non-looping clips from the search.
+    bool exclude_transition_clips = false;
     std::function<void(const MMQueryOutput&)> on_query_result;
 
     bool is_valid() const {

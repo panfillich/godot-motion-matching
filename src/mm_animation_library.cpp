@@ -6,6 +6,8 @@
 #include "math/stats.hpp"
 #include "mm_character.h"
 
+#include <godot_cpp/classes/animation.hpp>
+
 void MMAnimationLibrary::bake_data(const MMCharacter* p_character, const AnimationMixer* p_player, const Skeleton3D* p_skeleton) {
     ERR_FAIL_COND(features.is_empty());
 
@@ -122,7 +124,17 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
     }
 
     MMQueryOutput result;
-    result = _search_kd_tree(query_vector);
+    // KI-023: exclude the one-shot transition takes (non-looping start/stop)
+    // during a steady moving hold. Their acceleration ramp contains a steady
+    // middle section whose straight future trajectory beats the looping class,
+    // so without this the matcher holds the transition take instead of
+    // promoting to walk/run/sprint. The KD tree cannot skip poses, so this path
+    // scans the database linearly (a few hundred poses per query).
+    if (p_query_input.exclude_transition_clips) {
+        result = _search_naive(query_vector, true);
+    } else {
+        result = _search_kd_tree(query_vector);
+    }
     return std::move(result);
 }
 
@@ -243,14 +255,35 @@ float MMAnimationLibrary::_compute_feature_costs(int p_pose_index, const PackedF
     return pose_cost;
 }
 
-MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_query) const {
+MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_query, bool p_exclude_non_looping) const {
     float cost = FLT_MAX;
     MMQueryOutput result;
     TypedArray<StringName> animation_list = get_animation_list();
     int32_t dim_count = p_query.size();
     int64_t best_pose_index = -1;
+
+    // KI-023: loop-mode mask for the steady-hold transition-take exclusion.
+    std::vector<bool> looping;
+    if (p_exclude_non_looping) {
+        looping.resize(animation_list.size());
+        for (int64_t i = 0; i < animation_list.size(); i++) {
+            const Ref<Animation> animation = get_animation(animation_list[i]);
+            looping[i] = animation.is_valid() && animation->get_loop_mode() != Animation::LOOP_NONE;
+        }
+    }
+
     for (int64_t start_frame_index = 0; start_frame_index < motion_data.size(); start_frame_index += dim_count) {
-        int start_feature_index = start_frame_index;
+        if (p_exclude_non_looping) {
+            const int32_t pose_index = static_cast<int32_t>(start_frame_index / dim_count);
+            if (!looping[db_anim_index[pose_index]]) {
+                continue;
+            }
+        }
+        // Frame-relative feature offset: the absolute pose offset is
+        // start_frame_index, added below. (Was initialized to start_frame_index,
+        // double-counting it; the naive path was never exercised because query()
+        // used the KD tree.)
+        int start_feature_index = 0;
         float pose_cost = 0.f;
         Dictionary feature_costs;
         for (int64_t feature_index = 0; feature_index < features.size(); feature_index++) {
@@ -281,6 +314,12 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
     String library_name = get_path().get_file().get_basename() + "/";
     if (library_name.is_empty()) {
         library_name = get_name() + "/";
+    }
+
+    if (best_pose_index < 0) {
+        // No eligible pose (every clip excluded): return an empty match so the
+        // node keeps its current animation.
+        return result;
     }
 
     result.matched_pose_index = best_pose_index;

@@ -74,6 +74,25 @@ struct DecisionResult {
 // Pure function: same inputs, same result, no globals, no engine.
 DecisionResult decide(const DecisionInput& p_input);
 
+// KI-023 steady-hold handoff: the start handoff window. A one-shot transition
+// take (start/stop) is selectable only inside this window after the intent
+// becomes non-zero; after it elapses the steady hold must promote to the looping
+// class, so the query excludes the transition takes (see MMQueryInput).
+constexpr float TRANSITION_CLIP_HANDOFF_SECONDS = 0.5f;
+
+struct SteadyIntentInput {
+    bool moving_intent = false;
+    // Seconds the current *moving* hold has lasted since the last start-from-rest
+    // (a sector/tier change while already moving does not restart it, so the
+    // transition takes stay excluded through direction changes).
+    float steady_intent_seconds = 0.0f;
+    float handoff_seconds = TRANSITION_CLIP_HANDOFF_SECONDS;
+};
+
+// True once a steady moving intent has outlived the handoff window: the query
+// must then ignore the one-shot transition takes.
+bool exclude_transition_clips(const SteadyIntentInput& p_input);
+
 } // namespace mm_selection
 
 #endif // MM_SELECTION_DECISION_H

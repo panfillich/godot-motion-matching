@@ -44,7 +44,7 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
 
     const bool has_ended = !_current_animation_info.loop && _current_animation_info.time >= _current_animation_info.length;
 
-    const MMQueryInput* query_input = Object::cast_to<MMQueryInput>(get_parameter("motion_matching_input"));
+    MMQueryInput* query_input = Object::cast_to<MMQueryInput>(get_parameter("motion_matching_input"));
 
     // We run queries periodically, or when the animation is about to end
     const bool has_current_animation = !_last_query_output.animation_match.is_empty();
@@ -52,6 +52,15 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
 
     _prev_requested_velocity = query_input->target_velocity;
     _prev_facing = query_input->controller_transform.get_basis().get_euler().y;
+
+    // KI-023: accumulate how long the intent has stayed a steady moving hold.
+    // The one-shot start/stop takes are excluded from the query once this
+    // outlives the handoff window (the node resets it on an intent change).
+    if (_has_query_intent && _query_intent_velocity.length() > mm_intent::START_STOP_EPSILON) {
+        _steady_intent_time += delta_time;
+    } else {
+        _steady_intent_time = 0.0;
+    }
 
     const bool should_query =
         (_time_since_last_query > (1.0 / query_frequency)) ||
@@ -73,9 +82,27 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
 
     // Intent-change detection is evaluated once per query against the previous
     // query's intent, so a step change between query frames is still seen.
-    const bool intent_changed = _intent_changed(query_input);
-    _query_intent_velocity = _intent_local_velocity(query_input);
+    const mm_intent::Delta intent_delta = _intent_delta(query_input);
+    const bool intent_changed = intent_delta.changed;
+    // Reopen the handoff window on a start-from-rest or a pure tier (speed)
+    // change, so the move-handoff pose demotion can promote to the new tier's
+    // class (walk -> run). A sector change while moving must NOT reopen it:
+    // A -> W replayed the forward `start` take and over-rotated the body.
+    const Vector3 intent_local = _intent_local_velocity(query_input);
+    const bool is_moving = intent_local.length() > mm_intent::START_STOP_EPSILON;
+    _query_intent_velocity = intent_local;
     _has_query_intent = true;
+
+    const bool reopen_handoff = intent_delta.started ||
+        (intent_delta.tier_changed && !intent_delta.sector_changed);
+    if (reopen_handoff || !is_moving) {
+        _steady_intent_time = 0.0;
+    }
+    mm_selection::SteadyIntentInput steady_input;
+    steady_input.moving_intent = is_moving;
+    steady_input.steady_intent_seconds = static_cast<float>(_steady_intent_time);
+    steady_input.handoff_seconds = mm_selection::TRANSITION_CLIP_HANDOFF_SECONDS;
+    query_input->exclude_transition_clips = mm_selection::exclude_transition_clips(steady_input);
 
     // Run query
     AnimationTree* animation_tree = Object::cast_to<AnimationTree>(ObjectDB::get_instance(get_processing_animation_tree_instance_id()));
@@ -164,11 +191,15 @@ Vector3 MMAnimationNode::_intent_local_velocity(const MMQueryInput* p_input) con
     return p_input->controller_transform.basis.transposed().xform(world_velocity);
 }
 
+mm_intent::Delta MMAnimationNode::_intent_delta(const MMQueryInput* p_input) const {
+    const Vector3 current = _intent_local_velocity(p_input);
+    return mm_intent::compute(_query_intent_velocity, current, _has_query_intent);
+}
+
 bool MMAnimationNode::_intent_changed(const MMQueryInput* p_input) const {
     // The threshold math lives in the Godot-free intent-delta unit; the node only
     // supplies the aim-local velocity of this query and the previous one.
-    const Vector3 current = _intent_local_velocity(p_input);
-    return mm_intent::compute(_query_intent_velocity, current, _has_query_intent).changed;
+    return _intent_delta(p_input).changed;
 }
 
 void MMAnimationNode::_start_transition(const StringName p_animation, float p_time) {

@@ -85,4 +85,9 @@ DecisionResult decide(const DecisionInput& p_input) {
     return result;
 }
 
+bool exclude_transition_clips(const SteadyIntentInput& p_input) {
+    return p_input.moving_intent &&
+        p_input.steady_intent_seconds >= p_input.handoff_seconds;
+}
+
 } // namespace mm_selection

@@ -3,6 +3,7 @@
 
 #include "common.h"
 #include "mm_animation_library.h"
+#include "intent_delta.h"
 
 #include <godot_cpp/classes/animation_node_extension.hpp>
 
@@ -63,6 +64,8 @@ private:
     Vector3 _intent_local_velocity(const MMQueryInput* p_input) const;
     // True when the intent sector/tier started, stopped or changed between queries.
     bool _intent_changed(const MMQueryInput* p_input) const;
+    // Full intent delta of this query vs the previous one (start/stop/sector/tier).
+    mm_intent::Delta _intent_delta(const MMQueryInput* p_input) const;
     struct AnimationInfo {
         StringName name;
         double length = -1;
@@ -91,6 +94,9 @@ private:
     int _class_change_dwell_count{0};
     Vector3 _query_intent_velocity;
     bool _has_query_intent{false};
+    // Seconds the current intent has stayed steady (reset on every intent
+    // change and when the intent stops). Gates the KI-023 start/stop exclusion.
+    double _steady_intent_time{0.0};
 
     Vector3 _prev_requested_velocity;
     float _prev_facing;

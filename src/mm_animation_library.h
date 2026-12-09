@@ -60,7 +60,7 @@ private:
     void _normalize_data(PackedFloat32Array& p_data, size_t p_dim_count) const;
     float _compute_feature_costs(int p_pose_index, const PackedFloat32Array& p_query, Dictionary* p_feature_costs) const;
 
-    MMQueryOutput _search_naive(const PackedFloat32Array& p_query) const;
+    MMQueryOutput _search_naive(const PackedFloat32Array& p_query, bool p_exclude_non_looping = false) const;
     MMQueryOutput _search_kd_tree(const PackedFloat32Array& p_query);
 
     std::unique_ptr<KDTree> _kd_tree;

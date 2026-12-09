@@ -264,3 +264,53 @@ TEST_CASE("a keep from the same-class path clears the dwell") {
     CHECK(result.decision == Decision::Keep);
     CHECK(result.dwell_count == 0);
 }
+
+// --- KI-023 steady-hold transition-take exclusion -------------------------
+
+TEST_CASE("a transition take is excluded once a steady move outlives the handoff") {
+    SteadyIntentInput input;
+    input.moving_intent = true;
+    input.steady_intent_seconds = 0.5f;
+    input.handoff_seconds = 0.5f;
+
+    CHECK(exclude_transition_clips(input));
+}
+
+TEST_CASE("the handoff boundary is inclusive and the tick before is not") {
+    SteadyIntentInput input;
+    input.moving_intent = true;
+    input.handoff_seconds = 0.5f;
+
+    input.steady_intent_seconds = 0.4999f;
+    CHECK_FALSE(exclude_transition_clips(input));
+
+    input.steady_intent_seconds = 0.5f;
+    CHECK(exclude_transition_clips(input));
+}
+
+TEST_CASE("a fresh start from rest keeps the transition take selectable") {
+    SteadyIntentInput input;
+    input.moving_intent = true;
+    input.steady_intent_seconds = 0.0f; // timer reset by the start-from-rest
+
+    CHECK_FALSE(exclude_transition_clips(input));
+}
+
+TEST_CASE("a sector change while already moving stays excluded") {
+    // The node does not reset the steady clock on a sector/tier change, so the
+    // timer is still past the handoff and the start take stays excluded.
+    SteadyIntentInput input;
+    input.moving_intent = true;
+    input.steady_intent_seconds = 2.0f;
+    input.handoff_seconds = 0.5f;
+
+    CHECK(exclude_transition_clips(input));
+}
+
+TEST_CASE("a stopped intent keeps the stop take selectable") {
+    SteadyIntentInput input;
+    input.moving_intent = false;
+    input.steady_intent_seconds = 2.0f;
+
+    CHECK_FALSE(exclude_transition_clips(input));
+}
