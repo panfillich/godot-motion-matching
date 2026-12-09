@@ -43,6 +43,11 @@ public:
     // instead of promoting to walk/run/sprint. When set, the library excludes
     // non-looping clips from the search.
     bool exclude_transition_clips = false;
+    // Zero-intent rest constraint (design D1): while the provider's idle gate is
+    // active the query restricts the candidate set to the class that owns rest
+    // (MMAnimationLibrary::REST_CLASS). The flag is rewritten on every
+    // submission, so it cannot stick when the gate lifts.
+    bool rest_class_constraint = false;
     std::function<void(const MMQueryOutput&)> on_query_result;
 
     bool is_valid() const {

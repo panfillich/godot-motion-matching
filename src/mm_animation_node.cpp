@@ -114,11 +114,21 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
         "Library not baked: " + library);
     const MMQueryOutput query_output = animation_library->query(*query_input);
 
+    // Zero-intent rest constraint (design D1): an empty or non-rest constrained
+    // result (the library reported a missing rest class) keeps the incumbent
+    // without starting a transition, updating the accepted output or advancing
+    // the dwell. It never falls back to the stop take.
+    if (query_input->rest_class_constraint &&
+        (query_output.animation_match.is_empty() ||
+            MMAnimationLibrary::animation_class(query_output.animation_match) != MMAnimationLibrary::REST_CLASS)) {
+        return _update_current_animation(p_test_only);
+    }
+
     const bool is_same_animation = query_output.animation_match == _last_query_output.animation_match;
     const bool has_current_class = !_last_query_output.animation_match.is_empty();
     const bool is_same_class =
         has_current_class &&
-        _animation_class(query_output.animation_match) == _animation_class(_last_query_output.animation_match);
+        MMAnimationLibrary::animation_class(query_output.animation_match) == MMAnimationLibrary::animation_class(_last_query_output.animation_match);
     const double time_distance = _time_distance(_current_animation_info, query_output.time_match, unwarped_time);
     const bool is_same_time = time_distance < QUERY_TIME_ERROR;
 
@@ -126,7 +136,7 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     // over POD inputs, so a unit test can pin it without an AnimationTree or a
     // mixer. The node keeps only the state it owns (the dwell counter) and the
     // animation side effects below.
-    const String challenger_class = _animation_class(query_output.animation_match);
+    const String challenger_class = MMAnimationLibrary::animation_class(query_output.animation_match);
     mm_selection::DecisionInput decision_input;
     decision_input.has_current_class = has_current_class;
     decision_input.is_same_class = is_same_class;
@@ -138,6 +148,8 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     decision_input.challenger_is_start = challenger_class == "start";
     decision_input.moving_intent = _query_intent_velocity.length() > mm_intent::START_STOP_EPSILON;
     decision_input.intent_changed = intent_changed;
+    decision_input.rest_class_constraint = query_input->rest_class_constraint;
+    decision_input.challenger_is_rest = challenger_class == MMAnimationLibrary::REST_CLASS;
     decision_input.hysteresis_enabled = class_change_hysteresis;
     decision_input.current_cost = _last_query_output.cost;
     decision_input.challenger_cost = query_output.cost;
@@ -163,19 +175,11 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     return _update_current_animation(p_test_only);
 }
 
-String MMAnimationNode::_animation_class(const String& p_animation) {
-    const int separator = p_animation.find("__");
-    if (separator < 0) {
-        return p_animation;
-    }
-    return p_animation.substr(separator + 2);
-}
-
 // Idle and the start/stop transition takes are not a steady moving class: the
 // hysteresis only applies after a steady class is established, so the first
 // steady class can replace a transitional one immediately (design D3).
 bool MMAnimationNode::_is_transitional_class(const String& p_animation) {
-    const String movement_class = _animation_class(p_animation);
+    const String movement_class = MMAnimationLibrary::animation_class(p_animation);
     return movement_class.is_empty() ||
         movement_class == "idle" ||
         movement_class == "start" ||

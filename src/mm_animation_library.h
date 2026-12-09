@@ -31,6 +31,14 @@ public:
 
     void display_data(const Ref<EditorNode3DGizmo>& p_gizmo, const Transform3D& p_transform, String p_animation_name, int32_t p_pose_index) const;
 
+    // Movement class of a clip name: the suffix after `__` (empty if absent).
+    // Single-sourced here; the animation node and the library both use it.
+    static String animation_class(const String& p_animation);
+
+    // Zero-intent rest class (design D1): the class that owns the resting pose.
+    // A fixed constant, not an export or inspector knob.
+    static constexpr const char* REST_CLASS = "idle";
+
     int64_t compute_features_hash() const;
 
     bool needs_baking() const;
@@ -60,7 +68,10 @@ private:
     void _normalize_data(PackedFloat32Array& p_data, size_t p_dim_count) const;
     float _compute_feature_costs(int p_pose_index, const PackedFloat32Array& p_query, Dictionary* p_feature_costs) const;
 
-    MMQueryOutput _search_naive(const PackedFloat32Array& p_query, bool p_exclude_non_looping = false) const;
+    MMQueryOutput _search_naive(
+        const PackedFloat32Array& p_query,
+        bool p_exclude_non_looping = false,
+        const std::vector<bool>* p_candidate_mask = nullptr) const;
     MMQueryOutput _search_kd_tree(const PackedFloat32Array& p_query);
 
     std::unique_ptr<KDTree> _kd_tree;

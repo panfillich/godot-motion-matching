@@ -5,8 +5,18 @@
 #include "math/hash.h"
 #include "math/stats.hpp"
 #include "mm_character.h"
+#include "selection_decision.h"
 
 #include <godot_cpp/classes/animation.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
+
+String MMAnimationLibrary::animation_class(const String& p_animation) {
+    const int separator = p_animation.find("__");
+    if (separator < 0) {
+        return p_animation;
+    }
+    return p_animation.substr(separator + 2);
+}
 
 void MMAnimationLibrary::bake_data(const MMCharacter* p_character, const AnimationMixer* p_player, const Skeleton3D* p_skeleton) {
     ERR_FAIL_COND(features.is_empty());
@@ -124,13 +134,42 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
     }
 
     MMQueryOutput result;
-    // KI-023: exclude the one-shot transition takes (non-looping start/stop)
-    // during a steady moving hold. Their acceleration ramp contains a steady
-    // middle section whose straight future trajectory beats the looping class,
-    // so without this the matcher holds the transition take instead of
-    // promoting to walk/run/sprint. The KD tree cannot skip poses, so this path
-    // scans the database linearly (a few hundred poses per query).
-    if (p_query_input.exclude_transition_clips) {
+    // Zero-intent rest (design D1): while the provider's idle gate is active,
+    // restrict candidates to the class that owns rest. The pose feature alone
+    // keeps the native one-shot stop take as the nearest match (KI-031), so the
+    // class mask is the deterministic surface. The KD tree cannot skip poses,
+    // so a constrained query scans the database linearly (a few dozen clips).
+    if (p_query_input.rest_class_constraint) {
+        TypedArray<StringName> animation_list = get_animation_list();
+        std::vector<std::string> classes;
+        classes.reserve(static_cast<size_t>(animation_list.size()));
+        for (int64_t index = 0; index < animation_list.size(); index++) {
+            const String name = animation_list[index];
+            classes.push_back(std::string(animation_class(name).utf8().get_data()));
+        }
+        const mm_selection::RestClassFilter filter =
+            mm_selection::rest_class_filter(classes, REST_CLASS);
+        if (filter.candidate_count == 0) {
+            // Fail loud and return an empty match: the node keeps the incumbent
+            // and never falls back to the KD tree or to the stop take.
+            ERR_PRINT(vformat(
+                "MMAnimationLibrary: rest class constraint active but no '%s' class clip is present in '%s'",
+                REST_CLASS,
+                get_path()));
+            return result;
+        }
+        std::vector<bool> candidate_mask(static_cast<size_t>(animation_list.size()), false);
+        for (const int index : filter.admitted_indices) {
+            candidate_mask[static_cast<size_t>(index)] = true;
+        }
+        result = _search_naive(query_vector, p_query_input.exclude_transition_clips, &candidate_mask);
+    } else if (p_query_input.exclude_transition_clips) {
+        // KI-023: exclude the one-shot transition takes (non-looping start/stop)
+        // during a steady moving hold. Their acceleration ramp contains a steady
+        // middle section whose straight future trajectory beats the looping class,
+        // so without this the matcher holds the transition take instead of
+        // promoting to walk/run/sprint. The KD tree cannot skip poses, so this path
+        // scans the database linearly (a few hundred poses per query).
         result = _search_naive(query_vector, true);
     } else {
         result = _search_kd_tree(query_vector);
@@ -255,7 +294,7 @@ float MMAnimationLibrary::_compute_feature_costs(int p_pose_index, const PackedF
     return pose_cost;
 }
 
-MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_query, bool p_exclude_non_looping) const {
+MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_query, bool p_exclude_non_looping, const std::vector<bool>* p_candidate_mask) const {
     float cost = FLT_MAX;
     MMQueryOutput result;
     TypedArray<StringName> animation_list = get_animation_list();
@@ -273,8 +312,11 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
     }
 
     for (int64_t start_frame_index = 0; start_frame_index < motion_data.size(); start_frame_index += dim_count) {
+        const int32_t pose_index = static_cast<int32_t>(start_frame_index / dim_count);
+        if (p_candidate_mask != nullptr && !(*p_candidate_mask)[db_anim_index[pose_index]]) {
+            continue;
+        }
         if (p_exclude_non_looping) {
-            const int32_t pose_index = static_cast<int32_t>(start_frame_index / dim_count);
             if (!looping[db_anim_index[pose_index]]) {
                 continue;
             }

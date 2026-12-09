@@ -34,13 +34,23 @@ DecisionResult decide(const DecisionInput& p_input) {
         result.reason = Reason::ZeroIntentStart;
     }
 
-    // 4. Class-change hysteresis: keep the selected class unless a challenger
-    // beats its last query cost by the margin for the configured dwell.
-    // Same-class phase corrections and a real intent change bypass the dwell. A
-    // transitional incumbent is bypassed only while the intent is moving.
-    if (should_transition && p_input.hysteresis_enabled && p_input.has_current_class &&
+    // 4. Zero-intent rest class (design D1): while the query is restricted to
+    // the rest class and its challenger belongs to that class, leave a non-rest
+    // incumbent (typically the one-shot stop take) deterministically. The stop
+    // cost can win or tie at rest, so this bypasses the cost margin and dwell;
+    // without it the restricted query would keep presenting the stop take.
+    const bool rest_bypass = should_transition && p_input.rest_class_constraint &&
+        p_input.challenger_is_rest && p_input.has_current_class && !p_input.is_same_class;
+    if (rest_bypass) {
+        result.dwell_count = 0;
+        result.reason = Reason::RestClassBypass;
+    } else if (should_transition && p_input.hysteresis_enabled && p_input.has_current_class &&
         !p_input.is_same_class &&
         !(p_input.incumbent_transitional && p_input.moving_intent)) {
+        // 5. Class-change hysteresis: keep the selected class unless a challenger
+        // beats its last query cost by the margin for the configured dwell.
+        // Same-class phase corrections and a real intent change bypass the dwell. A
+        // transitional incumbent is bypassed only while the intent is moving.
         if (p_input.intent_changed) {
             result.dwell_count = 0;
             result.reason = Reason::IntentChangeBypass;
@@ -88,6 +98,19 @@ DecisionResult decide(const DecisionInput& p_input) {
 bool exclude_transition_clips(const SteadyIntentInput& p_input) {
     return p_input.moving_intent &&
         p_input.steady_intent_seconds >= p_input.handoff_seconds;
+}
+
+RestClassFilter rest_class_filter(
+    const std::vector<std::string>& p_animation_classes,
+    const std::string& p_rest_class) {
+    RestClassFilter result;
+    for (size_t index = 0; index < p_animation_classes.size(); ++index) {
+        if (p_animation_classes[index] == p_rest_class) {
+            result.admitted_indices.push_back(static_cast<int>(index));
+            result.candidate_count++;
+        }
+    }
+    return result;
 }
 
 } // namespace mm_selection

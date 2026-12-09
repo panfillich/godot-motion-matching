@@ -1,6 +1,9 @@
 #ifndef MM_SELECTION_DECISION_H
 #define MM_SELECTION_DECISION_H
 
+#include <string>
+#include <vector>
+
 // Godot-free decision gate (fork extraction, design D4).
 //
 // The moving-selection decision used to live inline in
@@ -36,6 +39,7 @@ enum class Reason {
     HysteresisSatisfied,
     SteadyHoldTransitionalChallenger,
     ZeroIntentStart,
+    RestClassBypass,
 };
 
 struct DecisionInput {
@@ -61,6 +65,13 @@ struct DecisionInput {
     float cost_margin = 0.05f;
     int dwell_count = 0;
     int dwell_required = 2;
+    // Zero-intent rest constraint (design D1): the query was restricted to the
+    // rest class and the challenger belongs to it. While these are true and the
+    // incumbent is a different class, the gate forces the rest transition
+    // regardless of cost margin/dwell, because a non-looping stop take must not
+    // remain the resting clip.
+    bool rest_class_constraint = false;
+    bool challenger_is_rest = false;
 };
 
 struct DecisionResult {
@@ -92,6 +103,20 @@ struct SteadyIntentInput {
 // True once a steady moving intent has outlived the handoff window: the query
 // must then ignore the one-shot transition takes.
 bool exclude_transition_clips(const SteadyIntentInput& p_input);
+
+// Zero-intent rest-class candidate filter (design D1). The library builds the
+// per-animation class mask once per constrained query, so the filter and the
+// empty-set behavior are unit-tested with the decision instead of inside the
+// Godot library. The returned indices are the positions of the classes equal to
+// p_rest_class; candidate_count is zero when the library has no rest clip.
+struct RestClassFilter {
+    std::vector<int> admitted_indices;
+    int candidate_count = 0;
+};
+
+RestClassFilter rest_class_filter(
+    const std::vector<std::string>& p_animation_classes,
+    const std::string& p_rest_class);
 
 } // namespace mm_selection
 

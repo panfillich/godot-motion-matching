@@ -252,6 +252,7 @@ void MMCharacter::_fall_to_floor(MMTrajectoryPoint& point, float delta_t) {
 }
 
 void MMCharacter::_fill_query_input(MMQueryInput& input) {
+    input.rest_class_constraint = rest_class_constraint;
     if (query_source == QUERY_SOURCE_INTENT) {
         // Capsule-authoritative intent query: the provider supplies the
         // future-only trajectory; no actual body/root-motion history is read.
@@ -466,6 +467,7 @@ void MMCharacter::_bind_methods() {
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, skeleton_follow_body);
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, apply_root_motion_to_skeleton);
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, synchronizer_enabled);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, rest_class_constraint);
 
     ADD_GROUP("Movement", "");
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, halflife, PROPERTY_HINT_RANGE, "0.0,1.0,0.01,or_greater");

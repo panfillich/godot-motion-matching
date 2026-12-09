@@ -56,8 +56,6 @@ protected:
 private:
     static Dictionary _output_to_dict(const MMQueryOutput& output);
     bool _should_force_query(const MMQueryInput* p_input, double p_delta_time) const;
-    // Movement class of a clip name: the suffix after `__` (empty if absent).
-    static String _animation_class(const String& p_animation);
     // Idle/start/stop: a transitional take the hysteresis does not lock.
     static bool _is_transitional_class(const String& p_animation);
     // Steady intent velocity in the character/aim-local frame (trajectory tail).

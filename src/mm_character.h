@@ -113,6 +113,9 @@ public:
     GETSET(bool, skeleton_follow_body, false);
     GETSET(bool, apply_root_motion_to_skeleton, false);
     GETSET(bool, synchronizer_enabled, false);
+    // Zero-intent rest-class constraint (design D1). Runtime-only, bound for the
+    // bridge; default false so an unconstrained query keeps the shipped surface.
+    GETSET(bool, rest_class_constraint, false);
 
     // Debug
     GETSET(bool, emit_result_signal, false);

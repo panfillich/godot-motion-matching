@@ -265,6 +265,97 @@ TEST_CASE("a keep from the same-class path clears the dwell") {
     CHECK(result.dwell_count == 0);
 }
 
+// --- Zero-intent rest-class constraint (design D1) -------------------------
+
+namespace {
+
+// Settled zero intent with the stop take as the incumbent and the rest-class
+// (idle) challenger: exactly the KI-031 state. The idle pose is more expensive
+// than the stop take, so a cost-margin-only gate would keep the stop take.
+DecisionInput rest_constrained_input() {
+    DecisionInput input = different_class_input();
+    input.moving_intent = false;
+    input.incumbent_transitional = true;
+    input.challenger_transitional = true;
+    input.challenger_is_rest = true;
+    input.rest_class_constraint = true;
+    input.current_cost = 0.00153f;
+    input.challenger_cost = 0.00200f;
+    input.dwell_required = 2;
+    return input;
+}
+
+} // namespace
+
+TEST_CASE("the rest filter admits only the rest class") {
+    const RestClassFilter filter = rest_class_filter(
+        {"walk", "idle", "stop", "idle"},
+        "idle");
+
+    CHECK(filter.candidate_count == 2);
+    CHECK(filter.admitted_indices.size() == 2);
+    if (filter.admitted_indices.size() == 2) {
+        CHECK(filter.admitted_indices[0] == 1);
+        CHECK(filter.admitted_indices[1] == 3);
+    }
+}
+
+TEST_CASE("the rest filter reports an empty set when the library has no rest clip") {
+    const RestClassFilter filter = rest_class_filter(
+        {"walk", "stop"},
+        "idle");
+
+    CHECK(filter.candidate_count == 0);
+    CHECK(filter.admitted_indices.empty());
+
+    const RestClassFilter empty = rest_class_filter({}, "idle");
+    CHECK(empty.candidate_count == 0);
+}
+
+TEST_CASE("the rest constraint forces the idle challenger despite the cost and dwell") {
+    const DecisionInput input = rest_constrained_input();
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::RestClassBypass);
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("the same settled input without the constraint keeps the stop take") {
+    DecisionInput input = rest_constrained_input();
+    input.rest_class_constraint = false;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::HysteresisDwell);
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("a same-class rest correction stays a phase correction under the constraint") {
+    DecisionInput input = rest_constrained_input();
+    input.is_same_class = true;
+    input.is_same_animation = false;
+    input.challenger_cost = 0.5f;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::PhaseCorrection);
+    CHECK(result.reason == Reason::PhaseCorrection);
+}
+
+TEST_CASE("the constraint does not force a non-rest challenger") {
+    DecisionInput input = rest_constrained_input();
+    input.challenger_is_rest = false;
+    input.challenger_transitional = false;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::HysteresisDwell);
+}
+
 // --- KI-023 steady-hold transition-take exclusion -------------------------
 
 TEST_CASE("a transition take is excluded once a steady move outlives the handoff") {
