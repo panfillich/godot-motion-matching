@@ -214,7 +214,9 @@ void MMAnimationNode::_start_transition(const StringName p_animation, float p_ti
     // A same-clip phase correction cannot be cross-faded: the mixer blends the
     // same animation instance twice and keeps one weight, so the rest pose fills
     // the remainder and sweeps the body (~180 deg pelvis flip). Snap the phase
-    // and keep the clip at full weight instead.
+    // (the time below) but keep the clip's current weight: a correction that
+    // lands while the clip is still fading in (the move->idle handoff) must not
+    // jump the incoming clip to full weight in one tick.
     const bool same_animation = !_current_animation_info.name.is_empty() &&
         p_animation == _current_animation_info.name;
     if (!_current_animation_info.name.is_empty() && blending_enabled && !same_animation) {
@@ -225,7 +227,9 @@ void MMAnimationNode::_start_transition(const StringName p_animation, float p_ti
     _current_animation_info.length = anim->get_length();
     _current_animation_info.loop = anim->get_loop_mode() == Animation::LOOP_LINEAR;
     _current_animation_info.time = p_time;
-    _current_animation_info.weight = (blending_enabled && !same_animation) ? 0.f : 1.f;
+    if (!same_animation) {
+        _current_animation_info.weight = blending_enabled ? 0.f : 1.f;
+    }
     _last_warp_offset = 0.0;
 }
 
@@ -268,6 +272,12 @@ PackedFloat32Array MMAnimationNode::_update_current_animation(bool p_test_only) 
             _current_animation_info.delta);
     }
 
+    // The weight spring is underdamped, so a step can overshoot: clamp the
+    // incoming weight to [0, 1] and every queued weight to non-negative, so the
+    // residual handed to the queue (`1 - current`) is never negative and a faded
+    // clip can never be scaled below zero.
+    _current_animation_info.weight = CLAMP(_current_animation_info.weight, 0.f, 1.f);
+
     // The queue is pushed at the front, so the oldest (most blended-out) entries
     // are at the back. Prune from the back so a fully faded clip cannot linger
     // with a zero weight.
@@ -282,18 +292,22 @@ PackedFloat32Array MMAnimationNode::_update_current_animation(bool p_test_only) 
     // the residual with the rest pose (a ~180 deg pelvis sweep at a transition).
     float prev_blend_total = 0.f;
     for (AnimationInfo& prev_info : _prev_animation_queue) {
+        prev_info.weight = MAX(prev_info.weight, 0.f);
         if (!prev_info.name.is_empty()) {
             prev_blend_total += prev_info.weight;
         }
     }
 
+    // "No valid previous pose" is a true absence of non-empty previous entries,
+    // not a non-positive total (which a negative spring overshoot used to fake).
+    const bool has_previous_pose = prev_blend_total > SMALL_NUMBER;
     float inv_blend = 1.f - _current_animation_info.weight;
-    if (prev_blend_total <= SMALL_NUMBER) {
+    if (!has_previous_pose) {
         _current_animation_info.weight = 1.f;
         inv_blend = 0.f;
     } else {
         for (AnimationInfo& prev_info : _prev_animation_queue) {
-            prev_info.weight *= inv_blend / prev_blend_total;
+            prev_info.weight = MAX(prev_info.weight * inv_blend / prev_blend_total, 0.f);
         }
     }
 
