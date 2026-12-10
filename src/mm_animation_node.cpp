@@ -1,5 +1,6 @@
 #include "mm_animation_node.h"
 
+#include "blend_policy.h"
 #include "editor/animation_tree_handler_plugin.h"
 #include "intent_delta.h"
 #include "math/spring.hpp"
@@ -14,6 +15,18 @@
 // Only play the matched animation if the matched time position
 // is QUERY_TIME_ERROR away from the current time
 constexpr float QUERY_TIME_ERROR = 0.05;
+
+// Newest queued blend sources kept when a new transition starts. The prune below
+// removes entries the pose can no longer see; the cap is a guard against a
+// pathological transition storm, not a working mechanism (consolidation keeps the
+// queue at 2-4 entries in practice). Six is derived from the halflife: at
+// 0.15 s / 30 Hz a faded entry takes ~26 ticks to reach 0.02, and a tap every
+// 4 ticks produces ~6 transitions in that window.
+constexpr int MAX_PREVIOUS_ANIMATIONS = mm_blend::MAX_PREVIOUS_ANIMATIONS;
+
+// A queued entry below this weight is invisible to the pose; it is dropped and
+// its weight is handed to the current clip so the weights keep summing to 1.
+constexpr float BLEND_PRUNE_WEIGHT = mm_blend::BLEND_PRUNE_WEIGHT;
 
 PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64Array& p_playback_info, bool p_test_only) {
     PackedFloat32Array default_result;
@@ -211,25 +224,76 @@ void MMAnimationNode::_start_transition(const StringName p_animation, float p_ti
     Ref<Animation> anim = animation_tree->get_animation(p_animation);
     ERR_FAIL_COND_MSG(anim.is_null(), vformat("Animation not found: %s", p_animation));
 
-    // A same-clip phase correction cannot be cross-faded: the mixer blends the
-    // same animation instance twice and keeps one weight, so the rest pose fills
-    // the remainder and sweeps the body (~180 deg pelvis flip). Snap the phase
-    // (the time below) but keep the clip's current weight: a correction that
-    // lands while the clip is still fading in (the move->idle handoff) must not
-    // jump the incoming clip to full weight in one tick.
+    // The playing clip owns its clock: the matcher selects the entry phase when
+    // the clip is entered and may never move it afterwards. A same-animation
+    // "phase correction" would re-seek the clip backwards a few frames on every
+    // query (30 Hz inside the idle cross-fade), which reads as a stuttering
+    // micro-freeze. Ignore it instead: the phase drift is a matcher-quality
+    // signal, not a playback command.
     const bool same_animation = !_current_animation_info.name.is_empty() &&
         p_animation == _current_animation_info.name;
-    if (!_current_animation_info.name.is_empty() && blending_enabled && !same_animation) {
+
+    // A clip can only be instanced once: the mixer keeps one weight per
+    // animation, and a duplicate's remainder is filled by the rest pose. If the
+    // incoming clip is still queued (an A->B->A switch, or a rapid intent
+    // toggle), drop that entry and carry its weight and phase into the incoming
+    // clip, so the pose neither pops nor stacks a duplicate.
+    real_t carried_weight = 0.f;
+    double carried_time = 0.0;
+    bool has_carried_time = false;
+    for (auto entry = _prev_animation_queue.begin(); entry != _prev_animation_queue.end();) {
+        if (entry->name == p_animation) {
+            if (!has_carried_time) {
+                carried_time = entry->time;
+                has_carried_time = true;
+            }
+            carried_weight += entry->weight;
+            entry = _prev_animation_queue.erase(entry);
+        } else {
+            ++entry;
+        }
+    }
+
+    if (same_animation) {
+        // No clock move, no warp reset, no queue push.
+        _current_animation_info.weight = CLAMP(
+            _current_animation_info.weight + carried_weight, 0.f, 1.f);
+        return;
+    }
+
+    if (!_current_animation_info.name.is_empty() && blending_enabled) {
         _prev_animation_queue.push_front(_current_animation_info);
+    }
+
+    // Bounded blend: only the newest entries survive; the rest are dropped by
+    // weight in _update_current_animation, which hands their weight to the
+    // current clip so the weights keep summing to 1.
+    while (static_cast<int>(_prev_animation_queue.size()) > MAX_PREVIOUS_ANIMATIONS) {
+        _prev_animation_queue.pop_back();
+    }
+
+    // Single-phase consolidation: the incoming clip's weight was carried from the
+    // queued entry (`carried = w_old / (w_old + w_cur)` with `w_cur = 0`, so the
+    // merged entry is fully the phase that was already playing). The entry phase
+    // splits by class: rest/transitional takes keep the queued phase while the
+    // wrapped shortest delta is inside PHASE_CONSOLIDATE_MAX_FRAC of the clip
+    // length; steady locomotion always takes the matcher phase (its queued phase
+    // is stale). The result is wrapped into the clip range.
+    double entry_time = p_time;
+    if (has_carried_time && carried_weight > SMALL_NUMBER) {
+        const double length = anim->get_length();
+        const bool loops = anim->get_loop_mode() == Animation::LOOP_LINEAR;
+        entry_time = mm_blend::consolidated_entry_time(
+            loops, length, carried_time, p_time, _is_transitional_class(p_animation));
     }
 
     _current_animation_info.name = p_animation;
     _current_animation_info.length = anim->get_length();
     _current_animation_info.loop = anim->get_loop_mode() == Animation::LOOP_LINEAR;
-    _current_animation_info.time = p_time;
-    if (!same_animation) {
-        _current_animation_info.weight = blending_enabled ? 0.f : 1.f;
-    }
+    _current_animation_info.time = entry_time;
+    _current_animation_info.weight = blending_enabled
+        ? CLAMP(carried_weight, 0.f, 1.f)
+        : 1.f;
     _last_warp_offset = 0.0;
 }
 
@@ -278,13 +342,6 @@ PackedFloat32Array MMAnimationNode::_update_current_animation(bool p_test_only) 
     // clip can never be scaled below zero.
     _current_animation_info.weight = CLAMP(_current_animation_info.weight, 0.f, 1.f);
 
-    // The queue is pushed at the front, so the oldest (most blended-out) entries
-    // are at the back. Prune from the back so a fully faded clip cannot linger
-    // with a zero weight.
-    while (!_prev_animation_queue.empty() && _prev_animation_queue.back().weight <= SMALL_NUMBER) {
-        _prev_animation_queue.pop_back();
-    }
-
     // Normalized blend weights in the queue. Only entries the mixer can actually
     // instance count: an empty animation name is skipped below, so it must not
     // make the total look complete. With no valid previous pose the current clip
@@ -309,6 +366,43 @@ PackedFloat32Array MMAnimationNode::_update_current_animation(bool p_test_only) 
         for (AnimationInfo& prev_info : _prev_animation_queue) {
             prev_info.weight = MAX(prev_info.weight * inv_blend / prev_blend_total, 0.f);
         }
+    }
+
+    // Post-normalisation prune: entries below the visible weight and any entry
+    // beyond the cap are dropped from the back (the oldest, most blended-out
+    // entries). Their weight is handed to the current clip, never to the
+    // normaliser, so the presented weights still sum to one and the pose shifts
+    // towards the target instead of towards unrelated clips.
+    float dropped_weight = 0.f;
+    while (!_prev_animation_queue.empty()) {
+        const mm_blend::PruneStep step = mm_blend::next_prune(
+            static_cast<int>(_prev_animation_queue.size()),
+            _prev_animation_queue.back().weight,
+            MAX_PREVIOUS_ANIMATIONS,
+            BLEND_PRUNE_WEIGHT);
+        if (!step.drop) {
+            break;
+        }
+        if (step.cap_drop) {
+            _cap_drops += 1;
+        }
+        dropped_weight += _prev_animation_queue.back().weight;
+        _prev_animation_queue.pop_back();
+    }
+    if (dropped_weight > 0.f) {
+        _current_animation_info.weight = CLAMP(
+            _current_animation_info.weight + dropped_weight, 0.f, 1.f);
+    }
+
+    // Invariant: the presented weights sum to one, so the mixer never fills the
+    // remainder with the rest pose. One threshold (1e-2) with the probe gate.
+    float prev_total_after_prune = 0.f;
+    for (const AnimationInfo& prev_info : _prev_animation_queue) {
+        prev_total_after_prune += prev_info.weight;
+    }
+    const float weight_sum = _current_animation_info.weight + prev_total_after_prune;
+    if (Math::abs(weight_sum - 1.f) > 1e-2f) {
+        WARN_PRINT_ONCE(vformat("MMAnimationNode: blend weights sum to %f, expected 1.", weight_sum));
     }
 
     if (!p_test_only) {
@@ -462,6 +556,8 @@ Dictionary MMAnimationNode::get_debug_blend_state() const {
     }
     result["prev_total"] = prev_total;
     result["prev_names"] = prev_names;
+    result["sum_weights"] = _current_animation_info.weight + prev_total;
+    result["cap_drops"] = _cap_drops;
     return result;
 }
 

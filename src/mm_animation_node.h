@@ -101,6 +101,9 @@ private:
     // Phase offset of the last returned (warped) time, so the query can compare
     // against the unwarped playback phase.
     double _last_warp_offset{0.0};
+    // Cumulative count of entries dropped by the hard queue cap (a guard, not a
+    // working mechanism). Exposed for the probe gate: zero on release/tap-storm.
+    int _cap_drops{0};
 };
 
 #endif // MM_ANIMATION_NODE_H
