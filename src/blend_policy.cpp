@@ -61,4 +61,29 @@ PruneStep next_prune(int count, float back_weight, int cap, float prune_weight) 
     return step;
 }
 
+double feature_gap(const float* p_query, const float* p_matched, int p_size, int p_start, int p_count) {
+    if (!p_query || !p_matched || p_start < 0 || p_count <= 0 || p_start + p_count > p_size) {
+        return 0.0;
+    }
+    double sum = 0.0;
+    for (int index = p_start; index < p_start + p_count; ++index) {
+        const double delta = static_cast<double>(p_query[index]) - static_cast<double>(p_matched[index]);
+        sum += delta * delta;
+    }
+    return std::sqrt(sum);
+}
+
+double transition_halflife_for_gap(double base, double gap, double gap_base, double gap_max, double halflife_max) {
+    if (base <= 0.0) {
+        // The startup pose snap sets the node-level halflife to 0; it is not a
+        // matched transition and must stay a snap.
+        return base;
+    }
+    if (gap <= gap_base || gap_max <= gap_base || halflife_max <= base) {
+        return base;
+    }
+    const double t = std::min((gap - gap_base) / (gap_max - gap_base), 1.0);
+    return base + (halflife_max - base) * t;
+}
+
 } // namespace mm_blend

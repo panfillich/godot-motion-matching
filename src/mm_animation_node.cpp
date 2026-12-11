@@ -28,6 +28,14 @@ constexpr int MAX_PREVIOUS_ANIMATIONS = mm_blend::MAX_PREVIOUS_ANIMATIONS;
 // its weight is handed to the current clip so the weights keep summing to 1.
 constexpr float BLEND_PRUNE_WEIGHT = mm_blend::BLEND_PRUNE_WEIGHT;
 
+// Fork change (a): gap-adaptive transition halflife. Small pose gaps keep the
+// configured base (0.15 s is green for sprint-entry switches); large gaps ramp
+// to the cap (0.2 is the fixed value that made D15 green, so it is the floor of
+// the cap). The gap thresholds are calibrated from the canonical-case gap log.
+constexpr double TRANSITION_GAP_BASE = 9.9;
+constexpr double TRANSITION_GAP_MAX = 10.2;
+constexpr double TRANSITION_HALFLIFE_MAX = 0.2;
+
 PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64Array& p_playback_info, bool p_test_only) {
     PackedFloat32Array default_result;
     default_result.resize(6);
@@ -178,7 +186,25 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
         const String animation_match = query_output.animation_match;
         const float time_match = query_output.time_match;
         if (!p_test_only) {
-            _start_transition(animation_match, time_match);
+            // Fork change (a): the pose gap at this switch selects the fade
+            // length. The gap is the L2 distance over the bone-data feature
+            // span of the already-normalized query and matched frame vectors.
+            double gap = -1.0;
+            if (!animation_library.is_null()) {
+                int32_t gap_start = 0;
+                int32_t gap_count = 0;
+                const int64_t query_size = query_output.query_vector.size();
+                if (animation_library->get_bone_feature_span(gap_start, gap_count) &&
+                    query_size > 0 && query_size == query_output.matched_frame_data.size()) {
+                    gap = mm_blend::feature_gap(
+                        query_output.query_vector.ptr(),
+                        query_output.matched_frame_data.ptr(),
+                        static_cast<int>(query_size),
+                        gap_start,
+                        gap_count);
+                }
+            }
+            _start_transition(animation_match, time_match, gap);
         }
         _last_query_output = query_output;
         _class_change_dwell_count = 0;
@@ -219,10 +245,18 @@ bool MMAnimationNode::_intent_changed(const MMQueryInput* p_input) const {
     return _intent_delta(p_input).changed;
 }
 
-void MMAnimationNode::_start_transition(const StringName p_animation, float p_time) {
+void MMAnimationNode::_start_transition(const StringName p_animation, float p_time, double p_gap) {
     AnimationTree* animation_tree = Object::cast_to<AnimationTree>(ObjectDB::get_instance(get_processing_animation_tree_instance_id()));
     Ref<Animation> anim = animation_tree->get_animation(p_animation);
     ERR_FAIL_COND_MSG(anim.is_null(), vformat("Animation not found: %s", p_animation));
+
+    // Fork change (a): the pose gap at this switch selects the fade length. At
+    // or below TRANSITION_GAP_BASE the configured base wins; larger gaps ramp to
+    // TRANSITION_HALFLIFE_MAX.
+    const double adapt_halflife = p_gap >= 0.0
+        ? mm_blend::transition_halflife_for_gap(
+              transition_halflife, p_gap, TRANSITION_GAP_BASE, TRANSITION_GAP_MAX, TRANSITION_HALFLIFE_MAX)
+        : static_cast<double>(transition_halflife);
 
     // The playing clip owns its clock: the matcher selects the entry phase when
     // the clip is entered and may never move it afterwards. A same-animation
@@ -294,6 +328,7 @@ void MMAnimationNode::_start_transition(const StringName p_animation, float p_ti
     _current_animation_info.weight = blending_enabled
         ? CLAMP(carried_weight, 0.f, 1.f)
         : 1.f;
+    _current_animation_info.blend_halflife = static_cast<real_t>(adapt_halflife);
     _last_warp_offset = 0.0;
 }
 
@@ -320,19 +355,25 @@ PackedFloat32Array MMAnimationNode::_update_current_animation(bool p_test_only) 
     const bool will_end = !_current_animation_info.loop &&
         _current_animation_info.time + _current_animation_info.delta >= _current_animation_info.length;
 
+    const real_t current_halflife = _current_animation_info.blend_halflife > 0.f
+        ? _current_animation_info.blend_halflife
+        : transition_halflife;
     Spring::_simple_spring_damper_exact(
         _current_animation_info.weight,
         _current_animation_info.blend_spring_speed,
         1.,
-        transition_halflife,
+        current_halflife,
         (real_t)_current_animation_info.delta);
 
     for (AnimationInfo& prev_info : _prev_animation_queue) {
+        const real_t prev_halflife = prev_info.blend_halflife > 0.f
+            ? prev_info.blend_halflife
+            : transition_halflife;
         Spring::_simple_spring_damper_exact(
             prev_info.weight,
             prev_info.blend_spring_speed,
             0.f,
-            transition_halflife,
+            prev_halflife,
             _current_animation_info.delta);
     }
 

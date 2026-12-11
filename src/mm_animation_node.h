@@ -74,12 +74,15 @@ private:
         bool is_external_seeking = false;
         real_t weight = 0.0;
         real_t blend_spring_speed = 0.0;
+        // Gap-adaptive fade length for this entry's transition (fork change (a));
+        // 0 falls back to the node-level `transition_halflife`.
+        real_t blend_halflife = 0.0;
     };
 
     std::deque<AnimationInfo> _prev_animation_queue;
     AnimationInfo _current_animation_info;
 
-    void _start_transition(const StringName p_animation, float p_time);
+    void _start_transition(const StringName p_animation, float p_time, double p_gap = -1.0);
     // Wraps looping clips; clamps the others to their length.
     static void _wrap_time(AnimationInfo& p_info);
     // Distance between two times of a clip, the short way round for looping clips.

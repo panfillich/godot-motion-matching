@@ -25,6 +25,9 @@ public:
     void bake_data(const MMCharacter* p_character, const AnimationMixer* p_player, const Skeleton3D* p_skeleton);
     MMQueryOutput query(const MMQueryInput& p_query_input);
     int64_t get_dim_count() const;
+    // Fork change (a): [start, start+count) of the first MMBoneDataFeature in
+    // the normalized feature vector; false when the library has none.
+    bool get_bone_feature_span(int32_t& r_start, int32_t& r_count) const;
     // Length of the part of p_animation that goes into the database (see end_margin).
     double get_baked_length(const Ref<Animation>& p_animation) const;
     int64_t get_animation_pose_count(String p_animation_name) const;

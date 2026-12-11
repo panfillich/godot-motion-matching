@@ -1,6 +1,7 @@
 #include "mm_animation_library.h"
 
 #include "common.h"
+#include "features/mm_bone_data_feature.h"
 #include "features/mm_feature.h"
 #include "math/hash.h"
 #include "math/stats.hpp"
@@ -174,6 +175,9 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
     } else {
         result = _search_kd_tree(query_vector);
     }
+    // The search helpers return a fresh output; attach the normalized query
+    // vector after the search so the node's gap-adaptive halflife can read it.
+    result.query_vector = query_vector;
     return std::move(result);
 }
 
@@ -185,6 +189,26 @@ int64_t MMAnimationLibrary::get_dim_count() const {
     }
 
     return dim_count;
+}
+
+bool MMAnimationLibrary::get_bone_feature_span(int32_t& r_start, int32_t& r_count) const {
+    int32_t offset = 0;
+    for (int64_t feature_index = 0; feature_index < features.size(); ++feature_index) {
+        const MMFeature* feature = Object::cast_to<MMFeature>(features[feature_index]);
+        if (!feature) {
+            continue;
+        }
+        const int32_t dimension_count = static_cast<int32_t>(feature->get_dimension_count());
+        if (Object::cast_to<MMBoneDataFeature>(feature)) {
+            r_start = offset;
+            r_count = dimension_count;
+            return true;
+        }
+        offset += dimension_count;
+    }
+    r_start = 0;
+    r_count = 0;
+    return false;
 }
 
 int64_t MMAnimationLibrary::get_animation_pose_count(String p_animation_name) const {
@@ -367,12 +391,13 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
     result.matched_pose_index = best_pose_index;
     result.animation_match = library_name + UtilityFunctions::str(animation_list[db_anim_index[best_pose_index]]);
     result.time_match = db_time_index[best_pose_index];
+    // The matched frame vector is the gap-adaptive halflife input; fill it even
+    // when the caller does not ask for the cost breakdown (fork change (a)).
+    result.matched_frame_data = motion_data.slice(
+        best_pose_index * dim_count,
+        (best_pose_index + 1) * dim_count);
 
     if (include_cost_results) {
-        result.matched_frame_data = motion_data.slice(
-            best_pose_index * dim_count,
-            (best_pose_index + 1) * dim_count);
-
         result.cost = _compute_feature_costs(
             best_pose_index,
             p_query,
@@ -416,12 +441,13 @@ MMQueryOutput MMAnimationLibrary::_search_kd_tree(const PackedFloat32Array& p_qu
     result.matched_pose_index = best_pose_index;
     result.animation_match = library_name + UtilityFunctions::str(animation_list[db_anim_index[best_pose_index]]);
     result.time_match = db_time_index[best_pose_index];
+    // The matched frame vector is the gap-adaptive halflife input; fill it even
+    // when the caller does not ask for the cost breakdown (fork change (a)).
+    result.matched_frame_data = motion_data.slice(
+        best_pose_index * p_query.size(),
+        (best_pose_index + 1) * p_query.size());
 
     if (include_cost_results) {
-        result.matched_frame_data = motion_data.slice(
-            best_pose_index * p_query.size(),
-            (best_pose_index + 1) * p_query.size());
-
         result.cost =
             _compute_feature_costs(
                 best_pose_index,

@@ -19,6 +19,9 @@ struct MMQueryOutput {
     float time_match;
     float cost;
     PackedFloat32Array matched_frame_data;
+    // Normalized query vector the matcher compared against (fork change (a),
+    // gap-adaptive transition halflife). Same layout as `matched_frame_data`.
+    PackedFloat32Array query_vector;
     Dictionary feature_costs;
 };
 

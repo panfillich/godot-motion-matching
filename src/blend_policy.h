@@ -46,4 +46,13 @@ struct PruneStep {
 // visible weight. `cap_drop` marks the entries removed by the cap guard.
 PruneStep next_prune(int count, float back_weight, int cap, float prune_weight);
 
+// Fork change (a): L2 distance between the normalized query vector and the
+// matched frame over a contiguous feature span (the bone-data dimensions). The
+// caller supplies the span from the library's feature layout.
+double feature_gap(const float* p_query, const float* p_matched, int p_size, int p_start, int p_count);
+
+// Gap-adaptive transition halflife: the configured base for gaps at/below
+// `gap_base`, a linear ramp to `halflife_max` at `gap_max`, capped above it.
+double transition_halflife_for_gap(double base, double gap, double gap_base, double gap_max, double halflife_max);
+
 } // namespace mm_blend
