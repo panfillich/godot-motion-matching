@@ -13,7 +13,10 @@
 #include <godot_cpp/classes/input_event.hpp>
 #include <godot_cpp/classes/skeleton3d.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/variant.hpp>
+
+#include <array>
 
 using namespace godot;
 
@@ -87,6 +90,17 @@ public:
     Vector3 get_last_root_motion_position() const { return _last_root_motion_position; }
     Quaternion get_last_root_motion_rotation() const { return _last_root_motion_rotation; }
 
+    // Raw mixer-output pose snapshot (KI-043): post-blend, pre-offset, pre-IK,
+    // pre-aim. The intent query's pose feature reads this snapshot instead of
+    // the live Skeleton3D that the presentation modifiers write.
+    PackedFloat32Array get_raw_pose_sample() const;
+    // Raw sample captured at a specific capture counter (exact comparison for
+    // the query sample point; KI-043 diagnostic).
+    PackedFloat32Array get_raw_pose_sample_at(int64_t p_updates) const;
+    PackedFloat32Array get_query_pose_sample() const;
+    int64_t get_raw_pose_updates() const { return _raw_pose_updates; }
+    int64_t get_query_pose_updates() const { return _query_pose_updates; }
+
     // Trajectory
     GETSET(float, trajectory_delta_time, 0.5f);
     GETSET(float, history_delta_time, 0.5f);
@@ -116,6 +130,9 @@ public:
     // Zero-intent rest-class constraint (design D1). Runtime-only, bound for the
     // bridge; default false so an unconstrained query keeps the shipped surface.
     GETSET(bool, rest_class_constraint, false);
+    // Query pose sample point (KI-043): true reads the raw mixer-output snapshot,
+    // false the live post-modifier Skeleton3D (legacy rollback only).
+    GETSET(bool, use_raw_pose_snapshot, true);
 
     // Debug
     GETSET(bool, emit_result_signal, false);
@@ -141,6 +158,7 @@ private:
 
     // Motion Matching
     void _fill_query_input(MMQueryInput& input);
+    const SkeletonState& _query_skeleton_state() const;
     void _update_query();
     void _apply_root_motion();
     void _record_query_snapshot(const MMQueryInput& p_input);
@@ -152,6 +170,10 @@ private:
     void _fill_current_skeleton_state(SkeletonState& p_state) const;
     void _reset_skeleton_state();
     void _update_skeleton_state(double delta_t);
+    // Captures the mixer-output pose (called first on `mixer_applied`, before
+    // the GDScript presentation modifiers write the live skeleton).
+    void _capture_raw_pose();
+    PackedFloat32Array _pose_sample(const SkeletonState& p_state) const;
 
     void _on_query_result(const MMQueryOutput& output);
 
@@ -175,6 +197,18 @@ private:
 
     // Skeleton State
     SkeletonState _skeleton_state;
+    // Raw mixer-output snapshot the query pose feature reads (KI-043).
+    SkeletonState _raw_skeleton_state;
+    // Recent raw captures, indexed by capture counter (fixed ring, no per-tick
+    // allocation): lets a test compare the query sample exactly.
+    static constexpr int RAW_HISTORY_SIZE{8};
+    std::array<SkeletonState, RAW_HISTORY_SIZE> _raw_history;
+    int64_t _raw_history_head{-1};
+    // Exact pose sample the last query consumed (diagnostic: proves the sample
+    // point is the raw snapshot, never the live post-modifier skeleton).
+    SkeletonState _query_pose_state;
+    int64_t _raw_pose_updates{0};
+    int64_t _query_pose_updates{0};
     int32_t _root_bone_idx{-1};
 
     // Motion Matching parameters

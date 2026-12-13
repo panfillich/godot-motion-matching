@@ -261,7 +261,9 @@ void MMCharacter::_fill_query_input(MMQueryInput& input) {
         input.trajectory_history = _desired_trajectory_history;
         input.controller_transform = query_character_transform;
         input.character_transform = query_character_transform;
-        input.skeleton_state = _skeleton_state;
+        _query_pose_state = _query_skeleton_state();
+        _query_pose_updates = _raw_pose_updates;
+        input.skeleton_state = _query_pose_state;
         input.on_query_result = std::bind(&MMCharacter::_on_query_result, this, std::placeholders::_1);
         return;
     }
@@ -271,8 +273,20 @@ void MMCharacter::_fill_query_input(MMQueryInput& input) {
     input.trajectory_history = get_trajectory_history();
     input.controller_transform = get_global_transform();
     input.character_transform = skeleton->get_global_transform();
-    input.skeleton_state = _skeleton_state;
+    _query_pose_state = _query_skeleton_state();
+    _query_pose_updates = _raw_pose_updates;
+    input.skeleton_state = _query_pose_state;
     input.on_query_result = std::bind(&MMCharacter::_on_query_result, this, std::placeholders::_1);
+}
+
+// The query pose feature reads the raw mixer-output snapshot (post-blend,
+// pre-offset, pre-IK, pre-aim; KI-043) so presentation modifiers cannot feed
+// selection. The legacy live sample stays available for rollback.
+const SkeletonState& MMCharacter::_query_skeleton_state() const {
+    if (use_raw_pose_snapshot && !_raw_skeleton_state.bone_states.empty()) {
+        return _raw_skeleton_state;
+    }
+    return _skeleton_state;
 }
 
 void MMCharacter::_record_query_snapshot(const MMQueryInput& p_input) {
@@ -282,6 +296,8 @@ void MMCharacter::_record_query_snapshot(const MMQueryInput& p_input) {
     _last_query_snapshot.get_or_add("character_transform", p_input.character_transform);
     _last_query_snapshot.get_or_add("controller_transform", p_input.controller_transform);
     _last_query_snapshot.get_or_add("query_source", query_source);
+    _last_query_snapshot.get_or_add("pose_sample", use_raw_pose_snapshot ? "raw" : "live");
+    _last_query_snapshot.get_or_add("raw_pose_updates", _raw_pose_updates);
 }
 void MMCharacter::_update_query() {
     // Fill query_input with data from the controller
@@ -382,6 +398,74 @@ void MMCharacter::_fill_current_skeleton_state(SkeletonState& p_state) const {
 void MMCharacter::_reset_skeleton_state() {
     _fill_current_skeleton_state(_skeleton_state);
     _skeleton_state.reset_velocities();
+    if (_raw_skeleton_state.bone_states.empty()) {
+        _raw_skeleton_state = SkeletonState(skeleton);
+        _fill_current_skeleton_state(_raw_skeleton_state);
+        _raw_skeleton_state.reset_velocities();
+    }
+}
+
+// Runs first on `mixer_applied` (the connection is made in ENTER_TREE, before
+// the child presentation modifiers connect in their `_ready`): the skeleton
+// holds the raw mixer output here, so this is the post-blend, pre-offset,
+// pre-IK, pre-aim sample the query pose feature must use.
+void MMCharacter::_capture_raw_pose() {
+    if (!skeleton) {
+        return;
+    }
+    const int32_t bone_count = skeleton->get_bone_count();
+    if (_raw_skeleton_state.bone_states.size() != (size_t)bone_count) {
+        _raw_skeleton_state = SkeletonState(skeleton);
+    }
+    _fill_current_skeleton_state(_raw_skeleton_state);
+    _raw_pose_updates++;
+    _raw_history_head = (int32_t)(_raw_pose_updates % RAW_HISTORY_SIZE);
+    SkeletonState& slot = _raw_history[(size_t)_raw_history_head];
+    if (slot.bone_states.size() != (size_t)bone_count) {
+        slot = SkeletonState(skeleton);
+    }
+    slot = _raw_skeleton_state;
+}
+
+PackedFloat32Array MMCharacter::get_raw_pose_sample() const {
+    return _pose_sample(_raw_skeleton_state);
+}
+
+PackedFloat32Array MMCharacter::get_raw_pose_sample_at(int64_t p_updates) const {
+    if (p_updates <= 0 || p_updates > _raw_pose_updates) {
+        return PackedFloat32Array();
+    }
+    if (_raw_pose_updates - p_updates >= RAW_HISTORY_SIZE) {
+        return PackedFloat32Array();
+    }
+    const int64_t slot_index = p_updates % RAW_HISTORY_SIZE;
+    return _pose_sample(_raw_history[(size_t)slot_index]);
+}
+
+PackedFloat32Array MMCharacter::get_query_pose_sample() const {
+    return _pose_sample(_query_pose_state);
+}
+
+// Flattens a skeleton state to pos(3) + rotation quaternion(4) per bone. The
+// diagnostic surface the perturbation-invariance suite hashes: a raw and a
+// query sample that must match prove the query never read a modified pose.
+PackedFloat32Array MMCharacter::_pose_sample(const SkeletonState& p_state) const {
+    PackedFloat32Array sample;
+    if (p_state.bone_states.empty()) {
+        return sample;
+    }
+    sample.resize((int64_t)p_state.bone_states.size() * 7);
+    int64_t index = 0;
+    for (const BoneState& state : p_state.bone_states) {
+        sample[index++] = state.pos.x;
+        sample[index++] = state.pos.y;
+        sample[index++] = state.pos.z;
+        sample[index++] = state.rot.x;
+        sample[index++] = state.rot.y;
+        sample[index++] = state.rot.z;
+        sample[index++] = state.rot.w;
+    }
+    return sample;
 }
 
 void MMCharacter::_update_skeleton_state(double delta_t) {
@@ -446,6 +530,11 @@ void MMCharacter::_bind_methods() {
         "set_desired_trajectory_history",
         "get_desired_trajectory_history");
     ClassDB::bind_method(D_METHOD("get_last_query_snapshot"), &MMCharacter::get_last_query_snapshot);
+    ClassDB::bind_method(D_METHOD("get_raw_pose_sample"), &MMCharacter::get_raw_pose_sample);
+    ClassDB::bind_method(D_METHOD("get_raw_pose_sample_at", "updates"), &MMCharacter::get_raw_pose_sample_at);
+    ClassDB::bind_method(D_METHOD("get_query_pose_sample"), &MMCharacter::get_query_pose_sample);
+    ClassDB::bind_method(D_METHOD("get_query_pose_updates"), &MMCharacter::get_query_pose_updates);
+    ClassDB::bind_method(D_METHOD("get_raw_pose_updates"), &MMCharacter::get_raw_pose_updates);
     ClassDB::bind_method(D_METHOD("get_last_root_motion_position"), &MMCharacter::get_last_root_motion_position);
     ClassDB::bind_method(D_METHOD("get_last_root_motion_rotation"), &MMCharacter::get_last_root_motion_rotation);
 
@@ -468,6 +557,7 @@ void MMCharacter::_bind_methods() {
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, apply_root_motion_to_skeleton);
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, synchronizer_enabled);
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, rest_class_constraint);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, use_raw_pose_snapshot);
 
     ADD_GROUP("Movement", "");
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, halflife, PROPERTY_HINT_RANGE, "0.0,1.0,0.01,or_greater");
@@ -522,6 +612,26 @@ void MMCharacter::_notification(int p_what) {
             _update_synchronizer(delta);
         }
     } break;
+    case NOTIFICATION_ENTER_TREE: {
+        // Connect before the child presentation modifiers connect in their
+        // `_ready`: signal connections run in insertion order, so this handler
+        // samples the raw mixer output before any bone-writing presentation
+        // layer (KI-043, `movement-model-c` task 2.3).
+        if (animation_tree) {
+            const Callable raw_pose_callback = callable_mp(this, &MMCharacter::_capture_raw_pose);
+            if (!animation_tree->is_connected("mixer_applied", raw_pose_callback)) {
+                animation_tree->connect("mixer_applied", raw_pose_callback);
+            }
+        }
+    } break;
+    case NOTIFICATION_EXIT_TREE: {
+        if (animation_tree && animation_tree->is_inside_tree()) {
+            const Callable raw_pose_callback = callable_mp(this, &MMCharacter::_capture_raw_pose);
+            if (animation_tree->is_connected("mixer_applied", raw_pose_callback)) {
+                animation_tree->disconnect("mixer_applied", raw_pose_callback);
+            }
+        }
+    } break;
     case NOTIFICATION_READY: {
         set_physics_process(true);
 
@@ -558,6 +668,9 @@ void MMCharacter::_notification(int p_what) {
 
             _skeleton_state = SkeletonState(skeleton);
             _reset_skeleton_state();
+            _raw_skeleton_state = SkeletonState(skeleton);
+            _fill_current_skeleton_state(_raw_skeleton_state);
+            _raw_skeleton_state.reset_velocities();
         }
 
     } break;
