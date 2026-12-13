@@ -157,6 +157,8 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
                 "MMAnimationLibrary: rest class constraint active but no '%s' class clip is present in '%s'",
                 REST_CLASS,
                 get_path()));
+            result.search_path = mm_query_diag::NAIVE_REST_MASK;
+            result.candidates_considered = 0;
             return result;
         }
         std::vector<bool> candidate_mask(static_cast<size_t>(animation_list.size()), false);
@@ -164,6 +166,7 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
             candidate_mask[static_cast<size_t>(index)] = true;
         }
         result = _search_naive(query_vector, p_query_input.exclude_transition_clips, &candidate_mask);
+        result.search_path = mm_query_diag::NAIVE_REST_MASK;
     } else if (p_query_input.exclude_transition_clips) {
         // KI-023: exclude the one-shot transition takes (non-looping start/stop)
         // during a steady moving hold. Their acceleration ramp contains a steady
@@ -172,8 +175,10 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
         // promoting to walk/run/sprint. The KD tree cannot skip poses, so this path
         // scans the database linearly (a few hundred poses per query).
         result = _search_naive(query_vector, true);
+        result.search_path = mm_query_diag::NAIVE_EXCLUDE;
     } else {
         result = _search_kd_tree(query_vector);
+        result.search_path = mm_query_diag::KD_TREE;
     }
     // The search helpers return a fresh output; attach the normalized query
     // vector after the search so the node's gap-adaptive halflife can read it.
@@ -324,6 +329,9 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
     TypedArray<StringName> animation_list = get_animation_list();
     int32_t dim_count = p_query.size();
     int64_t best_pose_index = -1;
+    // Diagnostics: poses that pass both masks, i.e. the ones cost-evaluated
+    // below. Incremented after the two guards so excluded poses are not counted.
+    int admitted_poses = 0;
 
     // KI-023: loop-mode mask for the steady-hold transition-take exclusion.
     std::vector<bool> looping;
@@ -345,6 +353,7 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
                 continue;
             }
         }
+        admitted_poses++;
         // Frame-relative feature offset: the absolute pose offset is
         // start_frame_index, added below. (Was initialized to start_frame_index,
         // double-counting it; the naive path was never exercised because query()
@@ -385,12 +394,14 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
     if (best_pose_index < 0) {
         // No eligible pose (every clip excluded): return an empty match so the
         // node keeps its current animation.
+        result.candidates_considered = admitted_poses;
         return result;
     }
 
     result.matched_pose_index = best_pose_index;
     result.animation_match = library_name + UtilityFunctions::str(animation_list[db_anim_index[best_pose_index]]);
     result.time_match = db_time_index[best_pose_index];
+    result.candidates_considered = admitted_poses;
     // The matched frame vector is the gap-adaptive halflife input; fill it even
     // when the caller does not ask for the cost breakdown (fork change (a)).
     result.matched_frame_data = motion_data.slice(

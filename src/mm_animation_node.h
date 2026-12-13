@@ -41,6 +41,13 @@ public:
     StringName get_current_animation_name() const { return _current_animation_info.name; }
     double get_current_animation_time() const { return _current_animation_info.time; }
     Dictionary get_debug_blend_state() const;
+    // Read-only query diagnostics (change instrument-motion-matching-query). They
+    // describe the last query that actually executed; early returns before the
+    // library query leave them untouched.
+    int64_t get_last_query_search_usec() const { return _last_query_search_usec; }
+    int64_t get_last_query_total_usec() const { return _last_query_total_usec; }
+    int get_last_query_path() const { return _last_query_path; }
+    int get_last_query_candidate_count() const { return _last_query_candidate_count; }
 
     virtual PackedFloat32Array _process_animation_node(const PackedFloat64Array& p_playback_info, bool p_test_only);
     virtual Array _get_parameter_list() const override;
@@ -90,6 +97,14 @@ private:
     PackedFloat32Array _update_current_animation(bool p_test_only);
 
     MMQueryOutput _last_query_output;
+    // Diagnostics of the last executed query (change instrument-motion-
+    // matching-query). Kept next to the read-mostly query state so they share a
+    // cache line; plain ints because the pipeline writes and reads them on the
+    // main thread.
+    int64_t _last_query_search_usec{0};
+    int64_t _last_query_total_usec{0};
+    int _last_query_path{mm_query_diag::CANDIDATES_NOT_APPLICABLE};
+    int _last_query_candidate_count{mm_query_diag::CANDIDATES_NOT_APPLICABLE};
     float _time_since_last_query{0.f};
     // Last query's class-change dwell progress and the intent it was evaluated for.
     int _class_change_dwell_count{0};

@@ -3,6 +3,7 @@
 
 #include "mm_bone_state.h"
 #include "mm_query.h"
+#include "mm_query_diagnostics.h"
 #include "mm_trajectory_point.h"
 
 #include <functional>
@@ -23,6 +24,13 @@ struct MMQueryOutput {
     // gap-adaptive transition halflife). Same layout as `matched_frame_data`.
     PackedFloat32Array query_vector;
     Dictionary feature_costs;
+    // Read-only diagnostics (change instrument-motion-matching-query): which
+    // search path the library took and how many poses the naive paths cost-
+    // evaluated after the mask/exclusion. The KD path cannot skip poses, so it
+    // leaves the sentinel in the count. Both fields stay at the sentinel until
+    // the dispatch below assigns them.
+    int search_path = mm_query_diag::CANDIDATES_NOT_APPLICABLE;
+    int candidates_considered = mm_query_diag::CANDIDATES_NOT_APPLICABLE;
 };
 
 class MMQueryInput : public RefCounted {

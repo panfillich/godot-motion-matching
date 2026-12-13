@@ -11,6 +11,7 @@
 #include <godot_cpp/classes/animation_library.hpp>
 #include <godot_cpp/classes/animation_tree.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/time.hpp>
 
 // Only play the matched animation if the matched time position
 // is QUERY_TIME_ERROR away from the current time
@@ -100,6 +101,9 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     }
 
     _time_since_last_query = 0.f;
+    // Diagnostics (change instrument-motion-matching-query): the total clock
+    // spans the executed-query block from here to both of its exits below.
+    const int64_t total_start = static_cast<int64_t>(Time::get_singleton()->get_ticks_usec());
 
     // Intent-change detection is evaluated once per query against the previous
     // query's intent, so a step change between query frames is still seen.
@@ -133,7 +137,11 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
         animation_library->db_anim_index.is_empty() || animation_library->db_time_index.is_empty(),
         PackedFloat32Array(),
         "Library not baked: " + library);
+    const int64_t search_start = static_cast<int64_t>(Time::get_singleton()->get_ticks_usec());
     const MMQueryOutput query_output = animation_library->query(*query_input);
+    _last_query_search_usec = static_cast<int64_t>(Time::get_singleton()->get_ticks_usec()) - search_start;
+    _last_query_path = query_output.search_path;
+    _last_query_candidate_count = query_output.candidates_considered;
 
     // Zero-intent rest constraint (design D1): an empty or non-rest constrained
     // result (the library reported a missing rest class) keeps the incumbent
@@ -142,6 +150,9 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     if (query_input->rest_class_constraint &&
         (query_output.animation_match.is_empty() ||
             MMAnimationLibrary::animation_class(query_output.animation_match) != MMAnimationLibrary::REST_CLASS)) {
+        // Second exit of the executed-query block: the total row must describe
+        // this query too, or it would keep a stale value.
+        _last_query_total_usec = static_cast<int64_t>(Time::get_singleton()->get_ticks_usec()) - total_start;
         return _update_current_animation(p_test_only);
     }
 
@@ -211,6 +222,7 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
         query_input->on_query_result(query_output);
     }
 
+    _last_query_total_usec = static_cast<int64_t>(Time::get_singleton()->get_ticks_usec()) - total_start;
     return _update_current_animation(p_test_only);
 }
 
@@ -582,6 +594,16 @@ void MMAnimationNode::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_current_animation_name"), &MMAnimationNode::get_current_animation_name);
     ClassDB::bind_method(D_METHOD("get_current_animation_time"), &MMAnimationNode::get_current_animation_time);
     ClassDB::bind_method(D_METHOD("get_debug_blend_state"), &MMAnimationNode::get_debug_blend_state);
+    // Read-only query diagnostics (change instrument-motion-matching-query):
+    // getter-only properties, updated once per executed query.
+    ClassDB::bind_method(D_METHOD("get_last_query_search_usec"), &MMAnimationNode::get_last_query_search_usec);
+    ClassDB::bind_method(D_METHOD("get_last_query_total_usec"), &MMAnimationNode::get_last_query_total_usec);
+    ClassDB::bind_method(D_METHOD("get_last_query_path"), &MMAnimationNode::get_last_query_path);
+    ClassDB::bind_method(D_METHOD("get_last_query_candidate_count"), &MMAnimationNode::get_last_query_candidate_count);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "last_query_search_usec"), "", "get_last_query_search_usec");
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "last_query_total_usec"), "", "get_last_query_total_usec");
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "last_query_path"), "", "get_last_query_path");
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "last_query_candidate_count"), "", "get_last_query_candidate_count");
 }
 
 Dictionary MMAnimationNode::get_debug_blend_state() const {

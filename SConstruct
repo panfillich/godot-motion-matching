@@ -96,6 +96,7 @@ test_objects = [
     test_env.Object("bin/tests/obj/selection_decision_test", "tests/selection_decision_test.cpp"),
     test_env.Object("bin/tests/obj/intent_delta_test", "tests/intent_delta_test.cpp"),
     test_env.Object("bin/tests/obj/blend_policy_test", "tests/blend_policy_test.cpp"),
+    test_env.Object("bin/tests/obj/query_diagnostics_test", "tests/query_diagnostics_test.cpp"),
 ]
 test_program = test_env.Program("bin/tests/mm_tests", test_objects)
 test_run = test_env.Command("bin/tests/mm_tests.passed", test_program, test_program[0].abspath)
