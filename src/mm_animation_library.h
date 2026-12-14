@@ -14,6 +14,9 @@
 #include <godot_cpp/variant/typed_array.hpp>
 
 #include <memory>
+#include <map>
+#include <string>
+#include <vector>
 
 class MMFeature;
 class MMCharacter;
@@ -37,6 +40,18 @@ public:
     // Movement class of a clip name: the suffix after `__` (empty if absent).
     // Single-sourced here; the animation node and the library both use it.
     static String animation_class(const String& p_animation);
+
+    // Load-time caches (change `capsule-only-addon-rewrite`, TD-009): the class
+    // id / transitional flag / loop flag per animation and the class strings are
+    // resolved once per animation set instead of `find("__") + substr` per query.
+    // Nothing here is serialized: the bake format and the library hashes are
+    // unchanged.
+    int32_t animation_class_id(const String& p_animation) const;
+    int32_t animation_class_id_at_pose(int32_t p_pose_index) const;
+    bool is_transitional_animation(const String& p_animation) const;
+    bool is_transitional_at_pose(int32_t p_pose_index) const;
+    const std::vector<std::string>& animation_classes() const;
+    const std::vector<bool>& animation_looping() const;
 
     // Zero-intent rest class (design D1): the class that owns the resting pose.
     // A fixed constant, not an export or inspector knob.
@@ -68,6 +83,7 @@ protected:
     static void _bind_methods();
 
 private:
+    void _ensure_animation_cache() const;
     void _normalize_data(PackedFloat32Array& p_data, size_t p_dim_count) const;
     float _compute_feature_costs(int p_pose_index, const PackedFloat32Array& p_query, Dictionary* p_feature_costs) const;
 
@@ -78,4 +94,18 @@ private:
     MMQueryOutput _search_kd_tree(const PackedFloat32Array& p_query);
 
     std::unique_ptr<KDTree> _kd_tree;
+
+    // Per-animation cache (see the public accessors). Mutable because the
+    // accessors are const and the library is immutable at query time.
+    mutable size_t _cache_animation_count = static_cast<size_t>(-1);
+    mutable std::vector<StringName> _cache_names;
+    mutable std::vector<std::string> _cache_classes;
+    mutable std::vector<int32_t> _cache_class_ids;
+    mutable std::vector<bool> _cache_transitional;
+    mutable std::vector<bool> _cache_looping;
+    mutable std::map<String, int32_t> _cache_class_id_by_name;
+    // Scratch buffers reused by `query()` (never serialized).
+    mutable PackedFloat32Array _query_scratch;
+    mutable std::vector<bool> _candidate_mask_scratch;
+    mutable std::vector<float> _dimension_weights;
 };

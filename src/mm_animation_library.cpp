@@ -19,6 +19,101 @@ String MMAnimationLibrary::animation_class(const String& p_animation) {
     return p_animation.substr(separator + 2);
 }
 
+void MMAnimationLibrary::_ensure_animation_cache() const {
+    const TypedArray<StringName> animation_list = get_animation_list();
+    const size_t count = static_cast<size_t>(animation_list.size());
+    if (_cache_animation_count == count && !_cache_names.empty()) {
+        return;
+    }
+    _cache_animation_count = count;
+    _cache_names.clear();
+    _cache_classes.clear();
+    _cache_class_ids.clear();
+    _cache_transitional.clear();
+    _cache_looping.clear();
+    _cache_class_id_by_name.clear();
+    _cache_names.reserve(count);
+    _cache_classes.reserve(count);
+    _cache_class_ids.reserve(count);
+    _cache_transitional.reserve(count);
+    _cache_looping.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+        const StringName animation_name = animation_list[static_cast<int64_t>(index)];
+        const String movement_class = animation_class(String(animation_name));
+        const std::string class_text(movement_class.utf8().get_data());
+        const String class_key = movement_class;
+        int32_t class_id = -1;
+        const auto found = _cache_class_id_by_name.find(class_key);
+        if (found == _cache_class_id_by_name.end()) {
+            class_id = static_cast<int32_t>(_cache_class_id_by_name.size());
+            _cache_class_id_by_name.emplace(class_key, class_id);
+        } else {
+            class_id = found->second;
+        }
+        _cache_names.push_back(animation_name);
+        _cache_classes.push_back(class_text);
+        _cache_class_ids.push_back(class_id);
+        _cache_transitional.push_back(
+            movement_class.is_empty() ||
+            movement_class == "idle" ||
+            movement_class == "start" ||
+            movement_class == "stop");
+        const Ref<Animation> animation = get_animation(animation_name);
+        _cache_looping.push_back(
+            animation.is_valid() && animation->get_loop_mode() != Animation::LOOP_NONE);
+    }
+}
+
+int32_t MMAnimationLibrary::animation_class_id(const String& p_animation) const {
+    _ensure_animation_cache();
+    const auto found = _cache_class_id_by_name.find(animation_class(p_animation));
+    return found == _cache_class_id_by_name.end() ? -1 : found->second;
+}
+
+int32_t MMAnimationLibrary::animation_class_id_at_pose(int32_t p_pose_index) const {
+    _ensure_animation_cache();
+    if (p_pose_index < 0 || p_pose_index >= db_anim_index.size()) {
+        return -1;
+    }
+    const int32_t animation_index = db_anim_index[p_pose_index];
+    if (animation_index < 0 || static_cast<size_t>(animation_index) >= _cache_class_ids.size()) {
+        return -1;
+    }
+    return _cache_class_ids[static_cast<size_t>(animation_index)];
+}
+
+bool MMAnimationLibrary::is_transitional_animation(const String& p_animation) const {
+    // Same rule as the pinned node helper; kept name-based for callers that only
+    // have the matched name. The per-pose variant uses the load-time cache.
+    const String movement_class = animation_class(p_animation);
+    return movement_class.is_empty() ||
+        movement_class == "idle" ||
+        movement_class == "start" ||
+        movement_class == "stop";
+}
+
+bool MMAnimationLibrary::is_transitional_at_pose(int32_t p_pose_index) const {
+    _ensure_animation_cache();
+    if (p_pose_index < 0 || p_pose_index >= db_anim_index.size()) {
+        return true;
+    }
+    const int32_t animation_index = db_anim_index[p_pose_index];
+    if (animation_index < 0 || static_cast<size_t>(animation_index) >= _cache_transitional.size()) {
+        return true;
+    }
+    return _cache_transitional[static_cast<size_t>(animation_index)];
+}
+
+const std::vector<std::string>& MMAnimationLibrary::animation_classes() const {
+    _ensure_animation_cache();
+    return _cache_classes;
+}
+
+const std::vector<bool>& MMAnimationLibrary::animation_looping() const {
+    _ensure_animation_cache();
+    return _cache_looping;
+}
+
 void MMAnimationLibrary::bake_data(const MMCharacter* p_character, const AnimationMixer* p_player, const Skeleton3D* p_skeleton) {
     ERR_FAIL_COND(features.is_empty());
 
@@ -123,7 +218,10 @@ void MMAnimationLibrary::bake_data(const MMCharacter* p_character, const Animati
 }
 
 MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
-    PackedFloat32Array query_vector = PackedFloat32Array();
+    _ensure_animation_cache();
+    // Scratch reuse: resize(0) keeps the reserved capacity, so the per-feature
+    // appends below do not reallocate the query vector.
+    _query_scratch.resize(0);
     for (int64_t feature_index = 0; feature_index < features.size(); feature_index++) {
         const MMFeature* feature = Object::cast_to<MMFeature>(features[feature_index]);
         if (!feature) {
@@ -131,8 +229,9 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
         }
         PackedFloat32Array feature_data = feature->evaluate_runtime_data(p_query_input);
         feature->normalize(feature_data.ptrw());
-        query_vector.append_array(feature_data);
+        _query_scratch.append_array(feature_data);
     }
+    const PackedFloat32Array& query_vector = _query_scratch;
 
     MMQueryOutput result;
     // Zero-intent rest (design D1): while the provider's idle gate is active,
@@ -141,13 +240,7 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
     // class mask is the deterministic surface. The KD tree cannot skip poses,
     // so a constrained query scans the database linearly (a few dozen clips).
     if (p_query_input.rest_class_constraint) {
-        TypedArray<StringName> animation_list = get_animation_list();
-        std::vector<std::string> classes;
-        classes.reserve(static_cast<size_t>(animation_list.size()));
-        for (int64_t index = 0; index < animation_list.size(); index++) {
-            const String name = animation_list[index];
-            classes.push_back(std::string(animation_class(name).utf8().get_data()));
-        }
+        const std::vector<std::string>& classes = animation_classes();
         const mm_selection::RestClassFilter filter =
             mm_selection::rest_class_filter(classes, REST_CLASS);
         if (filter.candidate_count == 0) {
@@ -161,11 +254,12 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
             result.candidates_considered = 0;
             return result;
         }
-        std::vector<bool> candidate_mask(static_cast<size_t>(animation_list.size()), false);
+        // Reused mask: assign() keeps the capacity after the first query.
+        _candidate_mask_scratch.assign(classes.size(), false);
         for (const int index : filter.admitted_indices) {
-            candidate_mask[static_cast<size_t>(index)] = true;
+            _candidate_mask_scratch[static_cast<size_t>(index)] = true;
         }
-        result = _search_naive(query_vector, p_query_input.exclude_transition_clips, &candidate_mask);
+        result = _search_naive(query_vector, p_query_input.exclude_transition_clips, &_candidate_mask_scratch);
         result.search_path = mm_query_diag::NAIVE_REST_MASK;
     } else if (p_query_input.exclude_transition_clips) {
         // KI-023: exclude the one-shot transition takes (non-looping start/stop)
@@ -333,14 +427,11 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
     // below. Incremented after the two guards so excluded poses are not counted.
     int admitted_poses = 0;
 
-    // KI-023: loop-mode mask for the steady-hold transition-take exclusion.
-    std::vector<bool> looping;
+    // KI-023: loop-mode mask for the steady-hold transition-take exclusion. The
+    // per-animation loop flags are resolved once at library load.
+    const std::vector<bool>* looping = nullptr;
     if (p_exclude_non_looping) {
-        looping.resize(animation_list.size());
-        for (int64_t i = 0; i < animation_list.size(); i++) {
-            const Ref<Animation> animation = get_animation(animation_list[i]);
-            looping[i] = animation.is_valid() && animation->get_loop_mode() != Animation::LOOP_NONE;
-        }
+        looping = &animation_looping();
     }
 
     for (int64_t start_frame_index = 0; start_frame_index < motion_data.size(); start_frame_index += dim_count) {
@@ -348,8 +439,8 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
         if (p_candidate_mask != nullptr && !(*p_candidate_mask)[db_anim_index[pose_index]]) {
             continue;
         }
-        if (p_exclude_non_looping) {
-            if (!looping[db_anim_index[pose_index]]) {
+        if (looping != nullptr) {
+            if (!(*looping)[db_anim_index[pose_index]]) {
                 continue;
             }
         }
@@ -360,7 +451,6 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
         // used the KD tree.)
         int start_feature_index = 0;
         float pose_cost = 0.f;
-        Dictionary feature_costs;
         for (int64_t feature_index = 0; feature_index < features.size(); feature_index++) {
             const MMFeature* feature = Object::cast_to<MMFeature>(features[feature_index]);
             if (!feature) {
@@ -375,7 +465,6 @@ MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_quer
                     feature->calculate_normalized_weight(feature_dim_index);
             }
 
-            feature_costs.get_or_add(feature->get_class(), feature_cost);
             pose_cost += feature_cost;
             start_feature_index += feature->get_dimension_count();
         }
@@ -425,14 +514,16 @@ MMQueryOutput MMAnimationLibrary::_search_kd_tree(const PackedFloat32Array& p_qu
         _kd_tree->rebuild_tree(((int32_t)motion_data.size()) / dim_count, node_indices);
     }
 
-    std::vector<float> dimension_weights;
+    // Dimension weights depend on the live feature weights (the driver biases
+    // the pose feature), so they are refilled per query into a reused buffer.
+    _dimension_weights.clear();
     for (int64_t feature_index = 0; feature_index < features.size(); feature_index++) {
         const MMFeature* feature = Object::cast_to<MMFeature>(features[feature_index]);
         if (!feature) {
             continue;
         }
         for (int64_t feature_dim_index = 0; feature_dim_index < feature->get_dimension_count(); feature_dim_index++) {
-            dimension_weights.push_back(feature->calculate_normalized_weight(feature_dim_index));
+            _dimension_weights.push_back(feature->calculate_normalized_weight(feature_dim_index));
         }
     }
 
@@ -440,7 +531,7 @@ MMQueryOutput MMAnimationLibrary::_search_kd_tree(const PackedFloat32Array& p_qu
     int best_pose_index = _kd_tree->search_nn(
         motion_data.ptr(),
         p_query.ptr(),
-        dimension_weights);
+        _dimension_weights);
 
     MMQueryOutput result;
     String library_name = get_path().get_file().get_basename() + "/";

@@ -147,9 +147,14 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     // result (the library reported a missing rest class) keeps the incumbent
     // without starting a transition, updating the accepted output or advancing
     // the dwell. It never falls back to the stop take.
+    // Class comparisons use the library's load-time ids (TD-009), not per-query
+    // `find("__") + substr`.
+    const int32_t rest_class_id = animation_library->animation_class_id(MMAnimationLibrary::REST_CLASS);
+    const int32_t challenger_class_id =
+        animation_library->animation_class_id_at_pose(query_output.matched_pose_index);
     if (query_input->rest_class_constraint &&
         (query_output.animation_match.is_empty() ||
-            MMAnimationLibrary::animation_class(query_output.animation_match) != MMAnimationLibrary::REST_CLASS)) {
+            challenger_class_id != rest_class_id)) {
         // Second exit of the executed-query block: the total row must describe
         // this query too, or it would keep a stale value.
         _last_query_total_usec = static_cast<int64_t>(Time::get_singleton()->get_ticks_usec()) - total_start;
@@ -160,7 +165,9 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     const bool has_current_class = !_last_query_output.animation_match.is_empty();
     const bool is_same_class =
         has_current_class &&
-        MMAnimationLibrary::animation_class(query_output.animation_match) == MMAnimationLibrary::animation_class(_last_query_output.animation_match);
+        challenger_class_id >= 0 &&
+        challenger_class_id ==
+            animation_library->animation_class_id_at_pose(_last_query_output.matched_pose_index);
     const double time_distance = _time_distance(_current_animation_info, query_output.time_match, unwarped_time);
     const bool is_same_time = time_distance < QUERY_TIME_ERROR;
 
@@ -168,20 +175,22 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     // over POD inputs, so a unit test can pin it without an AnimationTree or a
     // mixer. The node keeps only the state it owns (the dwell counter) and the
     // animation side effects below.
-    const String challenger_class = MMAnimationLibrary::animation_class(query_output.animation_match);
+    const int32_t start_class_id = animation_library->animation_class_id("start");
     mm_selection::DecisionInput decision_input;
     decision_input.has_current_class = has_current_class;
     decision_input.is_same_class = is_same_class;
     decision_input.is_same_animation = is_same_animation;
     decision_input.is_same_time = is_same_time;
     decision_input.phase_continuity = phase_continuity;
-    decision_input.incumbent_transitional = _is_transitional_class(_last_query_output.animation_match);
-    decision_input.challenger_transitional = _is_transitional_class(query_output.animation_match);
-    decision_input.challenger_is_start = challenger_class == "start";
+    decision_input.incumbent_transitional =
+        animation_library->is_transitional_at_pose(_last_query_output.matched_pose_index);
+    decision_input.challenger_transitional =
+        animation_library->is_transitional_at_pose(query_output.matched_pose_index);
+    decision_input.challenger_is_start = challenger_class_id == start_class_id;
     decision_input.moving_intent = _query_intent_velocity.length() > mm_intent::START_STOP_EPSILON;
     decision_input.intent_changed = intent_changed;
     decision_input.rest_class_constraint = query_input->rest_class_constraint;
-    decision_input.challenger_is_rest = challenger_class == MMAnimationLibrary::REST_CLASS;
+    decision_input.challenger_is_rest = challenger_class_id == rest_class_id;
     decision_input.hysteresis_enabled = class_change_hysteresis;
     decision_input.current_cost = _last_query_output.cost;
     decision_input.challenger_cost = query_output.cost;
