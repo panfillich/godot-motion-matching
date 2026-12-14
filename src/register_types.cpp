@@ -18,14 +18,11 @@
 
 #include "modifiers/damped_skeleton_modifier.h"
 
-#include "synchronizers/mm_clamp_synchronizer.h"
-#include "synchronizers/mm_mix_synchronizer.h"
-#include "synchronizers/mm_rootmotion_synchronizer.h"
-#include "synchronizers/mm_synchronizer.h"
 
 #include "mm_animation_library.h"
 #include "mm_animation_node.h"
 #include "mm_query.h"
+#include "mm_query_driver.h"
 #include "mm_trajectory_point.h"
 
 void initialize_motion_matching_module(ModuleInitializationLevel p_level) {
@@ -39,12 +36,9 @@ void initialize_motion_matching_module(ModuleInitializationLevel p_level) {
         ClassDB::register_class<MMQueryInput>();
 
         ClassDB::register_class<MMCharacter>();
+        ClassDB::register_class<MMQueryDriver>();
 
         ClassDB::register_class<DampedSkeletonModifier>();
-        ClassDB::register_abstract_class<MMSynchronizer>();
-        ClassDB::register_class<MMClampSynchronizer>();
-        ClassDB::register_class<MMRootMotionSynchronizer>();
-        ClassDB::register_class<MMMixSynchronizer>();
     }
 
     if (p_level == MODULE_INITIALIZATION_LEVEL_EDITOR) {

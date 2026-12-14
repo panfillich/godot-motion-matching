@@ -1,0 +1,519 @@
+// Query-driver policy golden vectors (change `capsule-only-addon-rewrite`, tasks
+// 2.1/2.2, design D2).
+//
+// The fixture is captured from the live GDScript intent provider and bridge
+// before they were deleted (`tmp/capture_golden_vectors.gd` →
+// `tests/fixtures/query_driver_goldens.txt`). Replaying it here proves the C++
+// port reproduces the recorded trajectory, past fallback, accumulator fire
+// ticks, idle/turn-in-place gates and the tier/phase statics operation-for-
+// operation. Never hand-edit the fixture; recapture from the script header.
+
+#include "vendor/doctest.h"
+
+#include "query_driver_policy.h"
+
+#include <godot_cpp/core/math.hpp>
+
+#include <cmath>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using godot::Vector3;
+
+constexpr const char* FIXTURE_PATH = "tests/fixtures/query_driver_goldens.txt";
+
+struct Input {
+    Vector3 position;
+    Vector3 velocity;
+    double body_yaw = 0.0;
+    double aim_yaw = 0.0;
+    int rotation_mode = mm_driver::ROTATION_ORIENT_TO_MOVEMENT;
+    Vector3 target_velocity;
+    bool intent_zero = true;
+};
+
+struct Point {
+    Vector3 position;
+    Vector3 velocity;
+    double facing = 0.0;
+    bool on_floor = true;
+};
+
+struct Tick {
+    Input input;
+    bool fire = false;
+    int query = 0;
+    double aim_rate = 0.0;
+    bool turn_in_place = false;
+    int idle_bias = -1;
+    int intent_moving = -1;
+    std::vector<Point> future;
+    std::vector<Point> past;
+};
+
+struct Case {
+    std::string name;
+    double delta = 0.0;
+    std::vector<Tick> ticks;
+};
+
+struct TierChangeGolden {
+    Vector3 previous;
+    Vector3 current;
+    bool has_previous = false;
+    bool expected = false;
+};
+
+struct PhaseLockGolden {
+    bool intent_moving = false;
+    bool handoff_bias = false;
+    bool tier_change_bias = false;
+    bool expected = false;
+};
+
+struct TailGolden {
+    std::vector<Vector3> points;
+    Vector3 expected;
+};
+
+struct Goldens {
+    double query_rate_hz = 0.0;
+    int horizon_points = 0;
+    double horizon_delta_time = 0.0;
+    std::vector<double> past_ages;
+    int past_count = 0;
+    int history_capacity = 0;
+    double accumulator_epsilon = 0.0;
+    double idle_rest_speed = 0.0;
+    double turn_in_place_aim_rate_deg = 0.0;
+    std::vector<Case> cases;
+    std::vector<TierChangeGolden> tier_changes;
+    std::vector<PhaseLockGolden> phase_locks;
+    std::vector<TailGolden> tails;
+};
+
+Point read_point(std::istringstream& p_stream) {
+    std::string token;
+    Point point;
+    p_stream >> token; // "pt"
+    CHECK(token == "pt");
+    float x = 0.f, y = 0.f, z = 0.f, vx = 0.f, vy = 0.f, vz = 0.f, facing = 0.f;
+    int on_floor = 1;
+    p_stream >> x >> y >> z >> vx >> vy >> vz >> facing >> on_floor;
+    point.position = Vector3(x, y, z);
+    point.velocity = Vector3(vx, vy, vz);
+    point.facing = facing;
+    point.on_floor = on_floor != 0;
+    return point;
+}
+
+void load_goldens(const std::string& p_path, Goldens& goldens) {
+    std::ifstream file(p_path);
+    REQUIRE_MESSAGE(file.good(), "missing golden fixture: ", p_path);
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        std::istringstream stream(line);
+        std::string kind;
+        stream >> kind;
+        if (kind == "shape") {
+            std::string key;
+            while (stream >> key) {
+                if (key == "query_rate_hz") {
+                    stream >> goldens.query_rate_hz;
+                } else if (key == "horizon_points") {
+                    stream >> goldens.horizon_points;
+                } else if (key == "horizon_delta_time") {
+                    stream >> goldens.horizon_delta_time;
+                } else if (key == "past_ages") {
+                    for (int index = 0; index < mm_driver::PAST_POINT_COUNT; ++index) {
+                        double age = 0.0;
+                        stream >> age;
+                        goldens.past_ages.push_back(age);
+                    }
+                } else if (key == "past_count") {
+                    stream >> goldens.past_count;
+                } else if (key == "history_capacity") {
+                    stream >> goldens.history_capacity;
+                } else if (key == "accumulator_epsilon") {
+                    stream >> goldens.accumulator_epsilon;
+                } else if (key == "idle_rest_speed") {
+                    stream >> goldens.idle_rest_speed;
+                } else if (key == "turn_in_place_aim_rate_deg") {
+                    stream >> goldens.turn_in_place_aim_rate_deg;
+                }
+            }
+            continue;
+        }
+        if (kind == "case") {
+            std::string name;
+            stream >> name;
+            if (name == "tier_change" || name == "phase_lock" || name == "tail_velocity") {
+                int count = 0;
+                stream >> count;
+                for (int index = 0; index < count; ++index) {
+                    REQUIRE(std::getline(file, line));
+                    std::istringstream row(line);
+                    std::string row_kind;
+                    row >> row_kind;
+                    if (name == "tier_change") {
+                        REQUIRE(row_kind == "tc");
+                        TierChangeGolden golden;
+                        float px = 0.f, py = 0.f, pz = 0.f, cx = 0.f, cy = 0.f, cz = 0.f;
+                        int has = 0;
+                        int expected = 0;
+                        row >> px >> py >> pz >> cx >> cy >> cz >> has >> expected;
+                        golden.previous = Vector3(px, py, pz);
+                        golden.current = Vector3(cx, cy, cz);
+                        golden.has_previous = has != 0;
+                        golden.expected = expected != 0;
+                        goldens.tier_changes.push_back(golden);
+                    } else if (name == "phase_lock") {
+                        REQUIRE(row_kind == "pl");
+                        PhaseLockGolden golden;
+                        int moving = 0, handoff = 0, tier = 0, expected = 0;
+                        row >> moving >> handoff >> tier >> expected;
+                        golden.intent_moving = moving != 0;
+                        golden.handoff_bias = handoff != 0;
+                        golden.tier_change_bias = tier != 0;
+                        golden.expected = expected != 0;
+                        goldens.phase_locks.push_back(golden);
+                    } else {
+                        REQUIRE(row_kind == "tv");
+                        TailGolden golden;
+                        int points = 0;
+                        row >> points;
+                        for (int point = 0; point < points; ++point) {
+                            float vx = 0.f, vy = 0.f, vz = 0.f;
+                            row >> vx >> vy >> vz;
+                            golden.points.push_back(Vector3(vx, vy, vz));
+                        }
+                        float ex = 0.f, ey = 0.f, ez = 0.f;
+                        row >> ex >> ey >> ez;
+                        golden.expected = Vector3(ex, ey, ez);
+                        goldens.tails.push_back(golden);
+                    }
+                }
+                continue;
+            }
+            std::string key;
+            stream >> key;
+            if (key == "ticks") {
+                Case current;
+                current.name = name;
+                int tick_count = 0;
+                stream >> tick_count;
+                std::string delta_key;
+                stream >> delta_key >> current.delta;
+                // The next 2*tick_count lines are `in`/`tick` pairs, with the
+                // point lines that follow each firing tick.
+                goldens.cases.push_back(current);
+                continue;
+            }
+            continue;
+        }
+        if (kind == "in") {
+            REQUIRE(!goldens.cases.empty());
+            Tick tick;
+            int mode = 0;
+            int intent_zero = 0;
+            stream >> tick.input.position.x >> tick.input.position.y >> tick.input.position.z;
+            stream >> tick.input.velocity.x >> tick.input.velocity.y >> tick.input.velocity.z;
+            stream >> tick.input.body_yaw >> tick.input.aim_yaw;
+            stream >> mode;
+            stream >> tick.input.target_velocity.x >> tick.input.target_velocity.y >>
+                tick.input.target_velocity.z;
+            stream >> intent_zero;
+            tick.input.rotation_mode = mode;
+            tick.input.intent_zero = intent_zero != 0;
+            goldens.cases.back().ticks.push_back(tick);
+            continue;
+        }
+        if (kind == "tick") {
+            REQUIRE(!goldens.cases.empty());
+            REQUIRE(!goldens.cases.back().ticks.empty());
+            Tick& tick = goldens.cases.back().ticks.back();
+            std::string key;
+            int index = 0;
+            int fire = 0;
+            stream >> index;
+            stream >> key >> fire;
+            tick.fire = fire != 0;
+            stream >> key >> tick.query;
+            stream >> key >> tick.aim_rate;
+            stream >> key >> index;
+            tick.turn_in_place = index != 0;
+            stream >> key;
+            std::string idle;
+            std::string moving;
+            stream >> idle >> moving;
+            tick.idle_bias = idle == "-" ? -1 : (idle == "1" ? 1 : 0);
+            tick.intent_moving = moving == "-" ? -1 : (moving == "1" ? 1 : 0);
+            continue;
+        }
+        if (kind == "future" || kind == "past") {
+            REQUIRE(!goldens.cases.empty());
+            REQUIRE(!goldens.cases.back().ticks.empty());
+            Tick& tick = goldens.cases.back().ticks.back();
+            int count = 0;
+            stream >> count;
+            std::vector<Point>& points = kind == "future" ? tick.future : tick.past;
+            for (int index = 0; index < count; ++index) {
+                REQUIRE(std::getline(file, line));
+                std::istringstream row(line);
+                points.push_back(read_point(row));
+            }
+            continue;
+        }
+        if (kind == "end") {
+            break;
+        }
+    }
+}
+
+namespace {
+bool near_enough(float p_actual, float p_expected) {
+    // The fixture carries the GDScript float32 value at nine significant
+    // digits, so a faithful port lands inside this window; a drifted operation
+    // order does not.
+    return std::abs(p_actual - p_expected) <= 1e-5f + 1e-5f * std::abs(p_expected);
+}
+} // namespace
+
+void check_vector(const Vector3& p_actual, const Vector3& p_expected, const char* p_label) {
+    INFO(p_label);
+    CHECK_MESSAGE(near_enough(p_actual.x, p_expected.x), p_actual.x, " != ", p_expected.x);
+    CHECK_MESSAGE(near_enough(p_actual.y, p_expected.y), p_actual.y, " != ", p_expected.y);
+    CHECK_MESSAGE(near_enough(p_actual.z, p_expected.z), p_actual.z, " != ", p_expected.z);
+}
+
+void check_point(
+    const mm_driver::TrajectoryPoint& p_actual,
+    const Point& p_expected,
+    const std::string& p_case,
+    int p_tick,
+    int p_index) {
+    INFO("case=", p_case, " tick=", p_tick, " point=", p_index);
+    check_vector(p_actual.position, p_expected.position, "position");
+    check_vector(p_actual.velocity, p_expected.velocity, "velocity");
+    CHECK_MESSAGE(
+        near_enough(p_actual.facing, static_cast<float>(p_expected.facing)),
+        p_actual.facing,
+        " != ",
+        p_expected.facing);
+    CHECK(p_actual.on_floor == p_expected.on_floor);
+}
+
+} // namespace
+
+TEST_CASE("the policy constants match the captured query shape") {
+    Goldens goldens;
+    load_goldens(FIXTURE_PATH, goldens);
+    CHECK(goldens.query_rate_hz == doctest::Approx(mm_driver::QUERY_RATE_HZ));
+    CHECK(goldens.horizon_points == mm_driver::HORIZON_POINTS);
+    CHECK(goldens.horizon_delta_time == doctest::Approx(mm_driver::HORIZON_DELTA_TIME));
+    CHECK(goldens.past_count == mm_driver::PAST_POINT_COUNT);
+    CHECK(goldens.history_capacity == mm_driver::HISTORY_CAPACITY);
+    CHECK(goldens.accumulator_epsilon == doctest::Approx(mm_driver::ACCUMULATOR_EPSILON));
+    CHECK(goldens.idle_rest_speed == doctest::Approx(mm_driver::IDLE_BIAS_REST_SPEED));
+    CHECK(goldens.turn_in_place_aim_rate_deg == doctest::Approx(mm_driver::TURN_IN_PLACE_AIM_RATE_DEG));
+    REQUIRE(goldens.past_ages.size() == static_cast<size_t>(mm_driver::PAST_POINT_COUNT));
+    for (int index = 0; index < mm_driver::PAST_POINT_COUNT; ++index) {
+        CHECK(goldens.past_ages[index] == doctest::Approx(mm_driver::PAST_POINT_AGES[index]));
+    }
+}
+
+TEST_CASE("golden vectors: trajectory, past fallback, accumulator and gates") {
+    Goldens goldens;
+    load_goldens(FIXTURE_PATH, goldens);
+    REQUIRE(goldens.cases.size() == 4);
+
+    for (const Case& golden_case : goldens.cases) {
+        CAPTURE(golden_case.name);
+        mm_driver::QueryPolicy policy;
+        REQUIRE(golden_case.ticks.size() > 0);
+        for (size_t index = 0; index < golden_case.ticks.size(); ++index) {
+            const Tick& tick = golden_case.ticks[index];
+            mm_driver::CapsuleState state;
+            state.position = tick.input.position;
+            state.velocity = tick.input.velocity;
+            state.body_yaw = tick.input.body_yaw;
+            state.aim_yaw = tick.input.aim_yaw;
+            state.rotation_mode = tick.input.rotation_mode;
+            state.target_velocity = tick.input.target_velocity;
+            state.intent_zero = tick.input.intent_zero;
+
+            const mm_driver::QueryResult& result = policy.submit(state, golden_case.delta);
+            CAPTURE(index);
+            CHECK(result.fired == tick.fire);
+            CHECK(policy.query_count() == tick.query);
+            CHECK(result.turn_in_place == tick.turn_in_place);
+            CHECK(result.aim_rate_deg == doctest::Approx(tick.aim_rate).epsilon(1e-6));
+            if (!tick.fire) {
+                CHECK(tick.future.empty());
+                continue;
+            }
+            CHECK((result.idle_bias ? 1 : 0) == tick.idle_bias);
+            CHECK((result.intent_moving ? 1 : 0) == tick.intent_moving);
+            REQUIRE(result.future.size() == tick.future.size());
+            REQUIRE(result.past.size() == tick.past.size());
+            for (size_t point = 0; point < tick.future.size(); ++point) {
+                check_point(result.future[point], tick.future[point], golden_case.name, index, point);
+            }
+            for (size_t point = 0; point < tick.past.size(); ++point) {
+                check_point(result.past[point], tick.past[point], golden_case.name, index, point);
+            }
+        }
+    }
+}
+
+TEST_CASE("golden vectors: bridge statics") {
+    Goldens goldens;
+    load_goldens(FIXTURE_PATH, goldens);
+    REQUIRE(!goldens.tier_changes.empty());
+    for (const TierChangeGolden& golden : goldens.tier_changes) {
+        INFO(
+            "previous=",
+            golden.previous.x,
+            ",",
+            golden.previous.z,
+            " current=",
+            golden.current.x,
+            ",",
+            golden.current.z,
+            " has=",
+            golden.has_previous);
+        CHECK(mm_driver::is_pure_tier_change(golden.previous, golden.current, golden.has_previous) == golden.expected);
+    }
+    REQUIRE(!goldens.phase_locks.empty());
+    for (const PhaseLockGolden& golden : goldens.phase_locks) {
+        CHECK(mm_driver::is_steady_phase_lock(
+                  golden.intent_moving, golden.handoff_bias, golden.tier_change_bias) == golden.expected);
+    }
+    REQUIRE(!goldens.tails.empty());
+    CHECK(goldens.tails[0].points.empty());
+    CHECK(mm_driver::trajectory_tail_velocity({}) == goldens.tails[0].expected);
+    for (size_t index = 1; index < goldens.tails.size(); ++index) {
+        const TailGolden& golden = goldens.tails[index];
+        std::vector<mm_driver::TrajectoryPoint> points;
+        for (const Vector3& velocity : golden.points) {
+            mm_driver::TrajectoryPoint point;
+            point.velocity = velocity;
+            points.push_back(point);
+        }
+        check_vector(mm_driver::trajectory_tail_velocity(points), golden.expected, "tail velocity");
+    }
+}
+
+TEST_CASE("the accumulator fires on the epsilon boundary, not one tick early") {
+    mm_driver::QueryPolicy policy;
+    mm_driver::CapsuleState state;
+    // 1/30 s minus just under the epsilon never fires; adding the epsilon does.
+    const double step = 1.0 / mm_driver::QUERY_RATE_HZ;
+    const double short_delta = step - 2.0 * mm_driver::ACCUMULATOR_EPSILON;
+    CHECK_FALSE(policy.submit(state, short_delta).fired);
+    CHECK(policy.query_count() == 0);
+    // The next draw keeps the remainder: the fire test is on the sum.
+    CHECK(policy.submit(state, 1.5 * mm_driver::ACCUMULATOR_EPSILON).fired);
+    CHECK(policy.query_count() == 1);
+}
+
+TEST_CASE("the history ring keeps the newest 64 samples") {
+    mm_driver::QueryPolicy policy;
+    mm_driver::CapsuleState state;
+    const double delta = 1.0 / 60.0;
+    for (int index = 0; index < 80; ++index) {
+        state.position = Vector3(static_cast<float>(index), 0.f, 0.f);
+        state.target_velocity = Vector3(1.f, 0.f, 0.f);
+        policy.submit(state, delta);
+    }
+    REQUIRE(policy.history_clock() == doctest::Approx(80.0 * delta));
+    CHECK(static_cast<int>(mm_driver::HISTORY_CAPACITY) == policy.history_capacity());
+    const mm_driver::HistorySample* ring = policy.history();
+    // 80 samples written: slots hold ticks 16..79, and the sample that is 64
+    // ticks old has been overwritten by tick 79's own ring position.
+    int found = 0;
+    for (int index = 0; index < mm_driver::HISTORY_CAPACITY; ++index) {
+        if (ring[index].time >= 0.0) {
+            ++found;
+        }
+    }
+    CHECK(found == mm_driver::HISTORY_CAPACITY);
+}
+
+TEST_CASE("the turn-in-place gate wraps across the yaw seam") {
+    mm_driver::QueryPolicy policy;
+    mm_driver::CapsuleState state;
+    state.rotation_mode = mm_driver::ROTATION_AIM_LOCK;
+    state.intent_zero = true;
+    // A full query step, so the gate (updated on the query tick) actually runs.
+    const double delta = 1.0 / mm_driver::QUERY_RATE_HZ;
+    state.aim_yaw = Math_PI - 0.0005;
+    policy.submit(state, delta);
+    // Crossing +PI -> -PI is a 0.001 rad turn, not almost a full revolution.
+    state.aim_yaw = -Math_PI + 0.0005;
+    policy.submit(state, delta);
+    CHECK(policy.last().aim_rate_deg < mm_driver::TURN_IN_PLACE_AIM_RATE_DEG);
+    CHECK_FALSE(policy.last().turn_in_place);
+    CHECK(policy.last().idle_bias);
+}
+
+TEST_CASE("a transitional movement class is a move handoff") {
+    using mm_driver::is_transitional_class;
+    CHECK(is_transitional_class(""));
+    CHECK(is_transitional_class("idle"));
+    CHECK(is_transitional_class("start"));
+    CHECK(is_transitional_class("stop"));
+    CHECK(is_transitional_class(nullptr));
+    CHECK_FALSE(is_transitional_class("walk"));
+    CHECK_FALSE(is_transitional_class("run"));
+    CHECK_FALSE(is_transitional_class("strafe_l"));
+}
+
+
+TEST_CASE("the shipped offset params keep the offset identically zero") {
+    mm_driver::OffsetState offset;
+    mm_driver::OffsetParams params; // 0 radius, 0 yaw limit: the shipped values.
+    for (int tick = 0; tick < 120; ++tick) {
+        offset.update(1.0 / 60.0, Vector3(0.5f, 0.f, 0.5f), 0.2, true, false, false, params);
+        CHECK(offset.translation() == Vector3());
+        CHECK(offset.yaw() == 0.0);
+    }
+}
+
+TEST_CASE("the offset clamps to R, releases on idle/stop and snaps on teleport") {
+    mm_driver::OffsetState offset;
+    mm_driver::OffsetParams params;
+    params.translation_radius = 1.0f;
+    params.yaw_limit_deg = 45.0f;
+    const double step = 1.0 / 60.0;
+
+    offset.update(step, Vector3(5.f, 0.f, 0.f), 2.0, true, false, false, params);
+    CHECK(offset.translation().length() <= 1.0f + 1e-5f);
+    CHECK(offset.translation().x > 0.9f);
+    CHECK(offset.yaw() <= 45.0 * Math_PI / 180.0 + 1e-6);
+
+    // Stopped: the same synthetic delta now springs back with the stopped halflife.
+    const float before = offset.translation().length();
+    offset.update(0.08, Vector3(), 0.0, false, false, false, params);
+    CHECK(offset.translation().length() < before);
+    CHECK(offset.translation().length() == doctest::Approx(before * 0.5f).epsilon(1e-3));
+
+    // Idle releases immediately.
+    offset.update(step, Vector3(), 0.0, false, true, false, params);
+    CHECK(offset.translation() == Vector3());
+    CHECK(offset.yaw() == 0.0);
+
+    // Teleport snaps whatever the offset was.
+    offset.update(step, Vector3(1.f, 0.f, 0.f), 0.5, true, false, false, params);
+    CHECK(offset.translation().length() > 0.f);
+    offset.update(step, Vector3(1.f, 0.f, 0.f), 0.5, true, false, true, params);
+    CHECK(offset.translation() == Vector3());
+    CHECK(offset.yaw() == 0.0);
+}

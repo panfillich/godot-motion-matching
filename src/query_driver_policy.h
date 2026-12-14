@@ -1,0 +1,198 @@
+#pragma once
+
+// Godot-free query-driver policy (change `capsule-only-addon-rewrite`, design D2).
+//
+// Everything the GDScript intent provider and bridge did that can change a
+// recorded decision lives here, ported operation-for-operation: the capsule
+// history ring, the 30 Hz accumulator, the future/past trajectory builders, the
+// aim-rate and idle gates, and the tier/phase predicates. The doctest suite
+// pins it against golden vectors captured from the GDScript implementation
+// before it was deleted (`tests/fixtures/query_driver_goldens.txt`).
+//
+// Type discipline mirrors the original exactly: positions/velocities are
+// `godot::Vector3` (float components, so the same `move_toward`/`length` code
+// runs), while yaw angles, the history clock, the accumulator and the aim rate
+// are `double` because GDScript's `float` is a double.
+
+#include <godot_cpp/variant/vector3.hpp>
+
+#include <array>
+#include <vector>
+
+namespace mm_driver {
+
+using godot::Vector3;
+
+// Query shape (was `MotionMatchingIntentProvider`).
+constexpr double QUERY_RATE_HZ = 30.0;
+constexpr int HORIZON_POINTS = 8;
+constexpr float HORIZON_DELTA_TIME = 0.125f;
+constexpr int PAST_POINT_COUNT = 3;
+constexpr double PAST_POINT_AGES[PAST_POINT_COUNT] = {0.2, 0.4, 0.6};
+constexpr int HISTORY_CAPACITY = 64;
+constexpr double ACCUMULATOR_EPSILON = 0.000001;
+// Zero-intent idle gate: the capsule must have settled below this speed.
+constexpr double IDLE_BIAS_REST_SPEED = 0.05;
+// Turn-in-place gate: an aim rotating faster than this at standstill lifts the
+// idle gate so a turn/pivot class stays selectable.
+constexpr double TURN_IN_PLACE_AIM_RATE_DEG = 30.0;
+
+// Movement profile (was `PlayerLocomotionController.ACCELERATION/DECELERATION`).
+constexpr double ACCELERATION = 6.0;
+constexpr double DECELERATION = 8.0;
+
+// Intent tier/sector predicates (were `MotionMatchingBridge` statics).
+constexpr double INTENT_START_STOP_EPSILON = 0.05;
+constexpr double INTENT_SECTOR_CHANGE_RADIANS = 0.34906585;
+constexpr double INTENT_TIER_CHANGE_FRACTION = 0.15;
+
+enum RotationMode {
+    ROTATION_ORIENT_TO_MOVEMENT = 0,
+    ROTATION_AIM_LOCK = 1,
+};
+
+struct TrajectoryPoint {
+    Vector3 position;
+    Vector3 velocity;
+    float facing = 0.f;
+    bool on_floor = true;
+};
+
+struct CapsuleState {
+    Vector3 position;
+    Vector3 velocity;
+    double body_yaw = 0.0;
+    double aim_yaw = 0.0;
+    int rotation_mode = ROTATION_ORIENT_TO_MOVEMENT;
+    Vector3 target_velocity;
+    bool intent_zero = true;
+};
+
+struct HistorySample {
+    // `time` and `yaw` are float on purpose: the GDScript ring stored them in
+    // `PackedFloat32Array`, so the at-or-before comparison and the historical
+    // facing carry float32 precision. Reproducing that precision is part of the
+    // parity (the corpus records the resulting past points).
+    float time = -1.0f;
+    Vector3 position;
+    Vector3 velocity;
+    float yaw = 0.0f;
+    bool on_floor = true;
+};
+
+// The per-submission result the adapter submits.
+struct QueryResult {
+    bool fired = false;
+    std::vector<TrajectoryPoint> future;
+    std::vector<TrajectoryPoint> past;
+    Vector3 capsule_position;
+    Vector3 capsule_velocity;
+    double body_yaw = 0.0;
+    double aim_yaw = 0.0;
+    int rotation_mode = ROTATION_ORIENT_TO_MOVEMENT;
+    bool idle_bias = false;
+    bool intent_moving = false;
+    bool turn_in_place = false;
+    double aim_rate_deg = 0.0;
+    int query_count = 0;
+};
+
+// The capsule-derived future trajectory: index 0 is the capsule's current point
+// (the feature ignores it but expects it), then HORIZON_POINTS steps whose
+// velocity moves toward the flattened target at the controller's accel/decel.
+std::vector<TrajectoryPoint> build_future(const CapsuleState& p_state);
+
+// The capsule-derived past: PAST_POINT_COUNT points, nearest first, at the
+// recorded sample at or before `p_clock - age`; before any history exists the
+// current capsule point stands in so the shape stays stable.
+std::vector<TrajectoryPoint> build_past(
+    const HistorySample* p_ring,
+    int p_capacity,
+    double p_clock,
+    const CapsuleState& p_state);
+
+// Newest recorded sample at or before `p_target_time`, or -1.
+int sample_at_or_before(const HistorySample* p_ring, int p_capacity, double p_target_time);
+
+// The intent trajectory tail velocity (empty query = no intent).
+Vector3 trajectory_tail_velocity(const std::vector<TrajectoryPoint>& p_points);
+
+// Pure tier change: a speed change while both samples are moving and the sector
+// is unchanged. A sector change or a start/stop is not a tier change.
+bool is_pure_tier_change(Vector3 p_previous, Vector3 p_current, bool p_has_previous);
+
+// True while a steady moving class owns the pose (no handoff, no tier window).
+bool is_steady_phase_lock(bool p_intent_moving, bool p_handoff_bias, bool p_tier_change_bias);
+
+// A same-class match must be treated as a move handoff until a steady class
+// (`idle`, `start`, `stop` or no class at all) is left behind.
+bool is_transitional_class(const char* p_movement_class);
+
+// Presentation-only visual-root offset (design D8). Bounded by the shipped
+// translation radius and yaw limit, integrated from the read-only root-motion
+// capture, spring-backed and released on stop/idle. R = 0 ships, and the
+// mechanism is then identically zero (no drift, exact parity).
+struct OffsetParams {
+    float translation_radius = 0.f;
+    float yaw_limit_deg = 0.f;
+};
+
+constexpr double OFFSET_SPRING_HALFLIFE_MOVING = 0.15;
+constexpr double OFFSET_SPRING_HALFLIFE_STOPPED = 0.08;
+
+class OffsetState {
+public:
+    void reset();
+
+    // `p_root_delta`/`p_root_delta_yaw` are the read-only root-motion deltas of
+    // this tick; `p_moving`/`p_idle` release the offset; `p_teleport` snaps it.
+    void update(
+        double p_delta,
+        const Vector3& p_root_delta,
+        double p_root_delta_yaw,
+        bool p_moving,
+        bool p_idle,
+        bool p_teleport,
+        const OffsetParams& p_params);
+
+    Vector3 translation() const { return _translation; }
+    double yaw() const { return _yaw; }
+
+private:
+    Vector3 _translation;
+    double _yaw = 0.0;
+};
+
+// One driver instance's state machine: history ring + accumulator + gates.
+class QueryPolicy {
+public:
+    QueryPolicy();
+
+    void reset();
+
+    // One physics tick. Records the history sample every call and returns
+    // `fired` = true when the 30 Hz accumulator ran a query.
+    const QueryResult& submit(const CapsuleState& p_state, double p_delta);
+
+    const QueryResult& last() const { return _last; }
+    const HistorySample* history() const { return _ring.data(); }
+    int history_capacity() const { return HISTORY_CAPACITY; }
+    double history_clock() const { return _clock; }
+    double accumulator() const { return _accumulator; }
+    int query_count() const { return _query_count; }
+
+private:
+    void _update_turn_in_place(const CapsuleState& p_state);
+
+    std::array<HistorySample, HISTORY_CAPACITY> _ring;
+    int _write = 0;
+    double _clock = 0.0;
+    double _accumulator = 0.0;
+    double _last_aim_yaw = 0.0;
+    bool _turn_in_place = false;
+    double _aim_rate_deg = 0.0;
+    int _query_count = 0;
+    QueryResult _last;
+};
+
+} // namespace mm_driver

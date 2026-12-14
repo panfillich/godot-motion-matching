@@ -50,7 +50,6 @@ sources += Glob("src/editor/*.cpp")
 sources += Glob("src/features/*.cpp")
 sources += Glob("src/math/*.cpp")
 sources += Glob("src/modifiers/*.cpp")
-sources += Glob("src/synchronizers/*.cpp")
 
 if env["target"] in ["editor", "template_debug"]:
     try:
@@ -86,16 +85,21 @@ test_env = env.Clone()
 test_env["LIBS"] = []
 test_env["LIBPATH"] = []
 test_env.Append(CPPPATH=["src/", "tests/vendor/", "godot-cpp/include/"])
+# The toolchain builds without exceptions, so doctest must be told that fatal
+# assertions are allowed to abort a test instead of throwing.
+test_env.Append(CPPDEFINES=["DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS"])
 # The two units are also compiled into the extension, so the test objects get a
 # distinct target path: same source, different environment, no target collision.
 test_objects = [
     test_env.Object("bin/tests/obj/selection_decision", "src/selection_decision.cpp"),
     test_env.Object("bin/tests/obj/intent_delta", "src/intent_delta.cpp"),
     test_env.Object("bin/tests/obj/blend_policy", "src/blend_policy.cpp"),
+    test_env.Object("bin/tests/obj/query_driver_policy", "src/query_driver_policy.cpp"),
     test_env.Object("bin/tests/obj/test_main", "tests/test_main.cpp"),
     test_env.Object("bin/tests/obj/selection_decision_test", "tests/selection_decision_test.cpp"),
     test_env.Object("bin/tests/obj/intent_delta_test", "tests/intent_delta_test.cpp"),
     test_env.Object("bin/tests/obj/blend_policy_test", "tests/blend_policy_test.cpp"),
+    test_env.Object("bin/tests/obj/query_driver_policy_test", "tests/query_driver_policy_test.cpp"),
     test_env.Object("bin/tests/obj/query_diagnostics_test", "tests/query_diagnostics_test.cpp"),
 ]
 test_program = test_env.Program("bin/tests/mm_tests", test_objects)
