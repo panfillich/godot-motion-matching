@@ -20,10 +20,13 @@ const char* MOTION_MATCHING_NODE_NAME = "MotionMatching";
 const char* TREE_LIBRARY_NAME = "MotionMatching";
 
 // Pose-weight demotions and the windows that drive them (design D2; the single
-// source of the constants is the design table).
-constexpr float IDLE_BIAS_POSE_WEIGHT_SCALE = 0.02f;
-constexpr float TIER_CHANGE_POSE_WEIGHT_SCALE = 0.15f;
-constexpr float MOVE_HANDOFF_POSE_WEIGHT_SCALE = 0.1f;
+// source of the constants is the design table). The scales are double and the
+// arithmetic is double, exactly like GDScript's float64 multiply before the
+// float32 property assignment: a floatxfloat product rounds one ULP away and
+// flips near-tie matches (K2 replay, 2026-12-14).
+constexpr double IDLE_BIAS_POSE_WEIGHT_SCALE = 0.02;
+constexpr double TIER_CHANGE_POSE_WEIGHT_SCALE = 0.15;
+constexpr double MOVE_HANDOFF_POSE_WEIGHT_SCALE = 0.1;
 constexpr double TIER_CHANGE_BIAS_MAX_SECONDS = 1.0;
 constexpr double IDLE_BIAS_PHASE_HOLD_SECONDS = 0.4;
 constexpr double TELEPORT_DISTANCE = 1.0;
@@ -396,7 +399,7 @@ void MMQueryDriver::_apply_pose_bias(
     if (!_pose_feature.is_valid()) {
         return;
     }
-    float weight = _baked_pose_weight;
+    double weight = static_cast<double>(_baked_pose_weight);
     if (p_idle_bias) {
         weight *= IDLE_BIAS_POSE_WEIGHT_SCALE;
     } else if (p_tier_change_bias) {
@@ -404,7 +407,7 @@ void MMQueryDriver::_apply_pose_bias(
     } else if (p_handoff_bias) {
         weight *= MOVE_HANDOFF_POSE_WEIGHT_SCALE;
     }
-    _pose_feature->set_weight(weight);
+    _pose_feature->set_weight(static_cast<float>(weight));
     if (_motion_node != nullptr && _motion_node->has_method("set_phase_continuity")) {
         _motion_node->set("phase_continuity", p_phase_lock);
     }
