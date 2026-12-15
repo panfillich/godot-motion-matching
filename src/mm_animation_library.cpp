@@ -29,12 +29,16 @@ void MMAnimationLibrary::_ensure_animation_cache() const {
     _cache_names.clear();
     _cache_classes.clear();
     _cache_class_ids.clear();
+    _cache_roles.clear();
+    _cache_steady_excluded.clear();
     _cache_transitional.clear();
     _cache_looping.clear();
     _cache_class_id_by_name.clear();
     _cache_names.reserve(count);
     _cache_classes.reserve(count);
     _cache_class_ids.reserve(count);
+    _cache_roles.reserve(count);
+    _cache_steady_excluded.reserve(count);
     _cache_transitional.reserve(count);
     _cache_looping.reserve(count);
     for (size_t index = 0; index < count; ++index) {
@@ -53,14 +57,32 @@ void MMAnimationLibrary::_ensure_animation_cache() const {
         _cache_names.push_back(animation_name);
         _cache_classes.push_back(class_text);
         _cache_class_ids.push_back(class_id);
-        _cache_transitional.push_back(
-            movement_class.is_empty() ||
-            movement_class == "idle" ||
-            movement_class == "start" ||
-            movement_class == "stop");
         const Ref<Animation> animation = get_animation(animation_name);
         _cache_looping.push_back(
             animation.is_valid() && animation->get_loop_mode() != Animation::LOOP_NONE);
+    }
+    // Baked class/role table (D8/TD-009): prefer the baked table only when its
+    // length and every entry's class agree with the current clip set; otherwise
+    // derive once through the same shared predicate (legacy/stale bake).
+    bool baked_table_valid =
+        static_cast<size_t>(baked_classes.size()) == count &&
+        static_cast<size_t>(baked_roles.size()) == count;
+    if (baked_table_valid) {
+        for (size_t index = 0; index < count; ++index) {
+            if (String(baked_classes[static_cast<int64_t>(index)]) !=
+                String::utf8(_cache_classes[index].c_str())) {
+                baked_table_valid = false;
+                break;
+            }
+        }
+    }
+    for (size_t index = 0; index < count; ++index) {
+        const mm_selection::ClassRole role = baked_table_valid
+            ? static_cast<mm_selection::ClassRole>(baked_roles[static_cast<int64_t>(index)])
+            : mm_selection::class_role(_cache_classes[index].c_str());
+        _cache_roles.push_back(role);
+        _cache_steady_excluded.push_back(mm_selection::steady_hold_excluded(role));
+        _cache_transitional.push_back(mm_selection::is_transitional_role(role));
     }
 }
 
@@ -83,13 +105,11 @@ int32_t MMAnimationLibrary::animation_class_id_at_pose(int32_t p_pose_index) con
 }
 
 bool MMAnimationLibrary::is_transitional_animation(const String& p_animation) const {
-    // Same rule as the pinned node helper; kept name-based for callers that only
-    // have the matched name. The per-pose variant uses the load-time cache.
+    // One shared role predicate; kept name-based for callers that only have the
+    // matched name. The per-pose variant uses the load-time cache.
     const String movement_class = animation_class(p_animation);
-    return movement_class.is_empty() ||
-        movement_class == "idle" ||
-        movement_class == "start" ||
-        movement_class == "stop";
+    return mm_selection::is_transitional_role(
+        mm_selection::class_role(movement_class.utf8().get_data()));
 }
 
 bool MMAnimationLibrary::is_transitional_at_pose(int32_t p_pose_index) const {
@@ -121,6 +141,8 @@ void MMAnimationLibrary::bake_data(const MMCharacter* p_character, const Animati
     db_anim_index.clear();
     db_time_index.clear();
     db_pose_offset.clear();
+    baked_classes.clear();
+    baked_roles.clear();
 
     int32_t dim_count = 0;
     for (auto i = 0; i < features.size(); ++i) {
@@ -141,6 +163,10 @@ void MMAnimationLibrary::bake_data(const MMCharacter* p_character, const Animati
         const StringName& anim_name = animation_list[animation_index];
         Ref<Animation> animation = get_animation(anim_name);
         db_pose_offset.push_back(current_pose_offset);
+        const String movement_class = animation_class(String(anim_name));
+        const std::string class_text(movement_class.utf8().get_data());
+        baked_classes.push_back(movement_class);
+        baked_roles.push_back(static_cast<int32_t>(mm_selection::class_role(class_text.c_str())));
 
         // Initialize features
         for (int64_t feature_index = 0; feature_index < features.size(); feature_index++) {
@@ -259,16 +285,17 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
         for (const int index : filter.admitted_indices) {
             _candidate_mask_scratch[static_cast<size_t>(index)] = true;
         }
-        result = _search_naive(query_vector, p_query_input.exclude_transition_clips, &_candidate_mask_scratch);
+        result = _search_naive(
+            query_vector,
+            p_query_input.exclude_transition_clips ? &_cache_steady_excluded : nullptr,
+            &_candidate_mask_scratch);
         result.search_path = mm_query_diag::NAIVE_REST_MASK;
     } else if (p_query_input.exclude_transition_clips) {
-        // KI-023: exclude the one-shot transition takes (non-looping start/stop)
-        // during a steady moving hold. Their acceleration ramp contains a steady
-        // middle section whose straight future trajectory beats the looping class,
-        // so without this the matcher holds the transition take instead of
-        // promoting to walk/run/sprint. The KD tree cannot skip poses, so this path
-        // scans the database linearly (a few hundred poses per query).
-        result = _search_naive(query_vector, true);
+        // KI-023 + D9: exclude every non-Steady role (rest/transition/none and
+        // one-shot families) during a steady moving hold via the load-time role
+        // mask; only Steady gait poses stay candidates. The KD tree cannot skip
+        // poses, so this path scans the database linearly.
+        result = _search_naive(query_vector, &_cache_steady_excluded);
         result.search_path = mm_query_diag::NAIVE_EXCLUDE;
     } else {
         result = _search_kd_tree(query_vector);
@@ -417,32 +444,23 @@ float MMAnimationLibrary::_compute_feature_costs(int p_pose_index, const PackedF
     return pose_cost;
 }
 
-MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_query, bool p_exclude_non_looping, const std::vector<bool>* p_candidate_mask) const {
+MMQueryOutput MMAnimationLibrary::_search_naive(const PackedFloat32Array& p_query, const std::vector<bool>* p_role_exclusion, const std::vector<bool>* p_candidate_mask) const {
     float cost = FLT_MAX;
     MMQueryOutput result;
     TypedArray<StringName> animation_list = get_animation_list();
     int32_t dim_count = p_query.size();
     int64_t best_pose_index = -1;
-    // Diagnostics: poses that pass both masks, i.e. the ones cost-evaluated
+    // Diagnostics: poses that pass the masks, i.e. the ones cost-evaluated
     // below. Incremented after the two guards so excluded poses are not counted.
     int admitted_poses = 0;
-
-    // KI-023: loop-mode mask for the steady-hold transition-take exclusion. The
-    // per-animation loop flags are resolved once at library load.
-    const std::vector<bool>* looping = nullptr;
-    if (p_exclude_non_looping) {
-        looping = &animation_looping();
-    }
 
     for (int64_t start_frame_index = 0; start_frame_index < motion_data.size(); start_frame_index += dim_count) {
         const int32_t pose_index = static_cast<int32_t>(start_frame_index / dim_count);
         if (p_candidate_mask != nullptr && !(*p_candidate_mask)[db_anim_index[pose_index]]) {
             continue;
         }
-        if (looping != nullptr) {
-            if (!(*looping)[db_anim_index[pose_index]]) {
-                continue;
-            }
+        if (p_role_exclusion != nullptr && (*p_role_exclusion)[db_anim_index[pose_index]]) {
+            continue;
         }
         admitted_poses++;
         // Frame-relative feature offset: the absolute pose offset is
@@ -570,6 +588,8 @@ void MMAnimationLibrary::_bind_methods() {
     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::PACKED_FLOAT32_ARRAY, db_time_index, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::PACKED_FLOAT32_ARRAY, db_pose_offset, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::INT, schema_hash, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
+    BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::PACKED_STRING_ARRAY, baked_classes, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
+    BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::PACKED_INT32_ARRAY, baked_roles, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::PACKED_INT32_ARRAY, node_indices, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
     ClassDB::bind_method(D_METHOD("bake_data", "character", "mixer", "skeleton"), &MMAnimationLibrary::bake_data);
     ClassDB::bind_method(D_METHOD("needs_baking"), &MMAnimationLibrary::needs_baking);

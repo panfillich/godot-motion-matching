@@ -118,6 +118,37 @@ RestClassFilter rest_class_filter(
     const std::vector<std::string>& p_animation_classes,
     const std::string& p_rest_class);
 
+// Movement-class role (D8/TD-009 class/role table). One engine-free predicate
+// is the single source of class classification. The steady mask and the
+// transitional flags intentionally diverge on OneShot (D9): one-shots are
+// transition takes, not steady candidates.
+enum class ClassRole {
+    None = 0,   // empty / null class
+    Rest,       // idle
+    Transition, // start / stop
+    OneShot,    // turn / pivot / spin / reface / gait (all variants)
+    Steady,     // every gait class and unknown classes (admitted)
+};
+
+// nullptr or "" -> None; "idle" -> Rest; "start"/"stop" -> Transition;
+// prefix families "turn","pivot","spin","reface","gait" -> OneShot;
+// everything else -> Steady.
+ClassRole class_role(const char* p_movement_class);
+
+// True for None/Rest/Transition/OneShot: the steady-hold mask exclusion set
+// (only Steady poses are candidates during a steady hold).
+bool steady_hold_excluded(ClassRole p_role);
+// True for None/Rest/Transition only: the unchanged transitional-flag set
+// consumed by the decision gate, driver handoff bias and node phase helper.
+bool is_transitional_role(ClassRole p_role);
+
+struct SteadyHoldFilter {
+    std::vector<int> admitted_indices;
+    int candidate_count = 0;
+};
+
+SteadyHoldFilter steady_hold_filter(const std::vector<ClassRole>& p_roles);
+
 } // namespace mm_selection
 
 #endif // MM_SELECTION_DECISION_H

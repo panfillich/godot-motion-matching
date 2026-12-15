@@ -1,5 +1,7 @@
 #include "selection_decision.h"
 
+#include <cstring>
+
 namespace mm_selection {
 
 DecisionResult decide(const DecisionInput& p_input) {
@@ -106,6 +108,47 @@ RestClassFilter rest_class_filter(
     RestClassFilter result;
     for (size_t index = 0; index < p_animation_classes.size(); ++index) {
         if (p_animation_classes[index] == p_rest_class) {
+            result.admitted_indices.push_back(static_cast<int>(index));
+            result.candidate_count++;
+        }
+    }
+    return result;
+}
+
+ClassRole class_role(const char* p_movement_class) {
+    if (p_movement_class == nullptr || p_movement_class[0] == '\0') {
+        return ClassRole::None;
+    }
+    if (std::strcmp(p_movement_class, "idle") == 0) {
+        return ClassRole::Rest;
+    }
+    if (std::strcmp(p_movement_class, "start") == 0 ||
+        std::strcmp(p_movement_class, "stop") == 0) {
+        return ClassRole::Transition;
+    }
+    static const char* const kOneShotPrefixes[] = {
+        "turn", "pivot", "spin", "reface", "gait"};
+    for (const char* prefix : kOneShotPrefixes) {
+        if (std::strncmp(p_movement_class, prefix, std::strlen(prefix)) == 0) {
+            return ClassRole::OneShot;
+        }
+    }
+    return ClassRole::Steady;
+}
+
+bool steady_hold_excluded(ClassRole p_role) {
+    return p_role != ClassRole::Steady;
+}
+
+bool is_transitional_role(ClassRole p_role) {
+    return p_role == ClassRole::None || p_role == ClassRole::Rest ||
+        p_role == ClassRole::Transition;
+}
+
+SteadyHoldFilter steady_hold_filter(const std::vector<ClassRole>& p_roles) {
+    SteadyHoldFilter result;
+    for (size_t index = 0; index < p_roles.size(); ++index) {
+        if (!steady_hold_excluded(p_roles[index])) {
             result.admitted_indices.push_back(static_cast<int>(index));
             result.candidate_count++;
         }

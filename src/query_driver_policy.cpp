@@ -1,5 +1,7 @@
 #include "query_driver_policy.h"
 
+#include "selection_decision.h"
+
 #include <godot_cpp/core/math.hpp>
 
 #include <cmath>
@@ -139,11 +141,8 @@ bool is_steady_phase_lock(bool p_intent_moving, bool p_handoff_bias, bool p_tier
 }
 
 bool is_transitional_class(const char* p_movement_class) {
-    if (p_movement_class == nullptr) {
-        return true;
-    }
-    return p_movement_class[0] == '\0' || std::strcmp(p_movement_class, "idle") == 0 ||
-           std::strcmp(p_movement_class, "start") == 0 || std::strcmp(p_movement_class, "stop") == 0;
+    return mm_selection::is_transitional_role(
+        mm_selection::class_role(p_movement_class));
 }
 
 void OffsetState::reset() {

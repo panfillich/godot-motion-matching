@@ -240,10 +240,8 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
 // steady class can replace a transitional one immediately (design D3).
 bool MMAnimationNode::_is_transitional_class(const String& p_animation) {
     const String movement_class = MMAnimationLibrary::animation_class(p_animation);
-    return movement_class.is_empty() ||
-        movement_class == "idle" ||
-        movement_class == "start" ||
-        movement_class == "stop";
+    return mm_selection::is_transitional_role(
+        mm_selection::class_role(movement_class.utf8().get_data()));
 }
 
 Vector3 MMAnimationNode::_intent_local_velocity(const MMQueryInput* p_input) const {

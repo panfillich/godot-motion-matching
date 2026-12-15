@@ -3,6 +3,7 @@
 #include "mm_animation_node.h"
 
 #include "common.h"
+#include "selection_decision.h"
 
 #include <godot_cpp/classes/animation_node_blend_tree.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -476,7 +477,8 @@ bool MMQueryDriver::_is_transitional_clip(const String& p_clip) const {
         return true;
     }
     const String movement_class = p_clip.substr(separator + 2);
-    return mm_driver::is_transitional_class(movement_class.utf8().get_data());
+    return mm_selection::is_transitional_role(
+        mm_selection::class_role(movement_class.utf8().get_data()));
 }
 
 void MMQueryDriver::_update_offset(const mm_driver::QueryResult& p_result, double p_delta) {

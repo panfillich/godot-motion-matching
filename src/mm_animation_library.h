@@ -4,6 +4,7 @@
 #include "common.h"
 #include "features/mm_feature.h"
 #include "mm_query.h"
+#include "selection_decision.h"
 
 #include <godot_cpp/classes/animation_library.hpp>
 #include <godot_cpp/classes/editor_node3d_gizmo.hpp>
@@ -11,6 +12,7 @@
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/classes/skeleton3d.hpp>
+#include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 
 #include <memory>
@@ -76,6 +78,11 @@ public:
     GETSET(PackedInt32Array, db_pose_offset)
     GETSET(int64_t, schema_hash)
 
+    // Baked class/role table (D8/TD-009): one class entry and one role entry
+    // per animation, aligned with the animation list order.
+    GETSET(PackedStringArray, baked_classes)
+    GETSET(PackedInt32Array, baked_roles)
+
     // KD Tree data
     GETSET(PackedInt32Array, node_indices);
 
@@ -89,7 +96,7 @@ private:
 
     MMQueryOutput _search_naive(
         const PackedFloat32Array& p_query,
-        bool p_exclude_non_looping = false,
+        const std::vector<bool>* p_role_exclusion = nullptr,
         const std::vector<bool>* p_candidate_mask = nullptr) const;
     MMQueryOutput _search_kd_tree(const PackedFloat32Array& p_query);
 
@@ -101,6 +108,8 @@ private:
     mutable std::vector<StringName> _cache_names;
     mutable std::vector<std::string> _cache_classes;
     mutable std::vector<int32_t> _cache_class_ids;
+    mutable std::vector<mm_selection::ClassRole> _cache_roles;
+    mutable std::vector<bool> _cache_steady_excluded;
     mutable std::vector<bool> _cache_transitional;
     mutable std::vector<bool> _cache_looping;
     mutable std::map<String, int32_t> _cache_class_id_by_name;

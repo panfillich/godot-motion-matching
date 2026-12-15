@@ -405,3 +405,82 @@ TEST_CASE("a stopped intent keeps the stop take selectable") {
 
     CHECK_FALSE(exclude_transition_clips(input));
 }
+
+// --- Class/role predicate and steady-hold mask (D8/TD-009, D9) -------------
+
+TEST_CASE("class_role classifies the exact rest and transition names") {
+    CHECK(class_role(nullptr) == ClassRole::None);
+    CHECK(class_role("") == ClassRole::None);
+    CHECK(class_role("idle") == ClassRole::Rest);
+    CHECK(class_role("start") == ClassRole::Transition);
+    CHECK(class_role("stop") == ClassRole::Transition);
+}
+
+TEST_CASE("class_role classifies one-shot family prefixes and every variant") {
+    for (const char* name : {
+             "turn", "turn_l", "turn_r", "pivot", "pivot_l_180",
+             "spin", "spin_l", "reface", "reface_l", "gait",
+             "gait_walk_run"}) {
+        CAPTURE(name);
+        CHECK(class_role(name) == ClassRole::OneShot);
+    }
+}
+
+TEST_CASE("class_role defaults gait and unknown classes to steady") {
+    for (const char* name : {
+             "walk", "run", "sprint", "strafe_l", "run_backpedal",
+             "unknown_future_class"}) {
+        CAPTURE(name);
+        CHECK(class_role(name) == ClassRole::Steady);
+    }
+}
+
+TEST_CASE("steady_hold_excluded excludes every role except Steady") {
+    CHECK(steady_hold_excluded(ClassRole::None));
+    CHECK(steady_hold_excluded(ClassRole::Rest));
+    CHECK(steady_hold_excluded(ClassRole::Transition));
+    CHECK(steady_hold_excluded(ClassRole::OneShot));
+    CHECK_FALSE(steady_hold_excluded(ClassRole::Steady));
+}
+
+TEST_CASE("is_transitional_role keeps the unchanged None/Rest/Transition set") {
+    CHECK(is_transitional_role(ClassRole::None));
+    CHECK(is_transitional_role(ClassRole::Rest));
+    CHECK(is_transitional_role(ClassRole::Transition));
+    CHECK_FALSE(is_transitional_role(ClassRole::OneShot));
+    CHECK_FALSE(is_transitional_role(ClassRole::Steady));
+}
+
+TEST_CASE("steady_hold_filter admits only Steady roles by index") {
+    const std::vector<ClassRole> roles = {
+        ClassRole::Steady,
+        ClassRole::Rest,
+        ClassRole::OneShot,
+        ClassRole::Transition,
+        ClassRole::None,
+        ClassRole::Steady,
+    };
+    const SteadyHoldFilter filter = steady_hold_filter(roles);
+
+    CHECK(filter.candidate_count == 2);
+    CHECK(filter.admitted_indices.size() == 2);
+    if (filter.admitted_indices.size() == 2) {
+        CHECK(filter.admitted_indices[0] == 0);
+        CHECK(filter.admitted_indices[1] == 5);
+    }
+}
+
+TEST_CASE("steady_hold_filter counts zero when every role is excluded") {
+    const SteadyHoldFilter filter = steady_hold_filter(
+        {ClassRole::Rest, ClassRole::Transition, ClassRole::OneShot, ClassRole::None});
+
+    CHECK(filter.candidate_count == 0);
+    CHECK(filter.admitted_indices.empty());
+}
+
+TEST_CASE("steady_hold_filter counts zero on an empty role vector") {
+    const SteadyHoldFilter filter = steady_hold_filter({});
+
+    CHECK(filter.candidate_count == 0);
+    CHECK(filter.admitted_indices.empty());
+}
