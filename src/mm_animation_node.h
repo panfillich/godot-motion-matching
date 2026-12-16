@@ -53,6 +53,11 @@ public:
     // SELECTION_NOT_APPLICABLE before the first deciding query.
     int get_last_decision_reason() const { return _last_decision_reason; }
     bool get_last_decision_armed() const { return _last_decision_armed; }
+    // Fork (fix-ki018-pose-seam-blend): monotonic serial of applied clip
+    // transitions and whether the latest transition selected inertialization
+    // (pose assembly reads the raw mixer pose after the mixer applies).
+    int64_t get_inertialization_serial() const { return _inertialization_serial; }
+    bool is_last_transition_inertialized() const { return _last_transition_inertialized; }
 
     virtual PackedFloat32Array _process_animation_node(const PackedFloat64Array& p_playback_info, bool p_test_only);
     virtual Array _get_parameter_list() const override;
@@ -137,6 +142,11 @@ private:
     // Cumulative count of entries dropped by the hard queue cap (a guard, not a
     // working mechanism). Exposed for the probe gate: zero on release/tap-storm.
     int _cap_drops{0};
+    // Inertialization seam selection state (fork, fix-ki018-pose-seam-blend):
+    // the serial advances on every accepted clip switch; the flag records
+    // whether that switch used inertialization or the existing cross-fade.
+    int64_t _inertialization_serial{0};
+    bool _last_transition_inertialized{false};
 };
 
 #endif // MM_ANIMATION_NODE_H

@@ -2,6 +2,7 @@
 #define MM_CHARACTER_H
 
 #include "common.h"
+#include "inertialization_policy.h"
 #include "mm_bone_state.h"
 #include "mm_trajectory_point.h"
 
@@ -12,8 +13,11 @@
 #include <godot_cpp/variant/variant.hpp>
 
 #include <array>
+#include <vector>
 
 using namespace godot;
+
+class MMAnimationNode;
 
 // The capsule the controller moves, plus the two things the matcher still
 // needs from it (change `capsule-only-addon-rewrite`, design D1):
@@ -97,6 +101,14 @@ private:
     // Captures the mixer-output pose (called first on `mixer_applied`, before
     // the GDScript presentation modifiers write the live skeleton).
     void _capture_raw_pose();
+    // Inertialization pose assembly (fork, fix-ki018-pose-seam-blend task 2B.3):
+    // runs after the raw snapshot and the child presentation modifiers.
+    void _apply_inertialization_pose();
+    void _record_final_pose();
+    MMAnimationNode* _resolve_motion_matching_node();
+    void _refresh_animated_mask(const StringName& p_clip_name, int32_t p_bone_count);
+    mm_inertialization::PoseSample _read_local_pose(int32_t p_bone) const;
+    void _write_local_pose(int32_t p_bone, const mm_inertialization::PoseSample& p_pose);
     PackedFloat32Array _pose_sample(const SkeletonState& p_state) const;
     const SkeletonState& _query_skeleton_state() const;
 
@@ -120,6 +132,23 @@ private:
     int64_t _raw_pose_updates{0};
     int64_t _query_pose_updates{0};
     int32_t _root_bone_idx{-1};
+
+    // Inertialization pose assembly state (fork, fix-ki018-pose-seam-blend):
+    // fixed-size buffers resized once per skeleton, no per-tick allocation.
+    MMAnimationNode* _motion_matching_node{nullptr};
+    int64_t _last_inertialization_serial{0};
+    bool _inertialization_state_initialized{false};
+    bool _inertialization_active{false};
+    double _inertialization_elapsed{0.0};
+    double _inertialization_end{0.0};
+    std::vector<mm_inertialization::PoseOffset> _inertialization_offsets;
+    std::vector<mm_inertialization::PoseSample> _displayed_poses;
+    std::vector<mm_inertialization::PoseSample> _displayed_poses_previous;
+    std::vector<bool> _position_bone_mask;
+    std::vector<bool> _rotation_bone_mask;
+    std::vector<bool> _scale_bone_mask;
+    StringName _animated_mask_clip;
+    bool _animated_mask_valid{false};
 };
 
 #endif // MM_CHARACTER_H

@@ -2,6 +2,7 @@
 
 #include "blend_policy.h"
 #include "editor/animation_tree_handler_plugin.h"
+#include "inertialization_policy.h"
 #include "intent_delta.h"
 #include "math/spring.hpp"
 #include "mm_query.h"
@@ -36,6 +37,17 @@ constexpr float BLEND_PRUNE_WEIGHT = mm_blend::BLEND_PRUNE_WEIGHT;
 constexpr double TRANSITION_GAP_BASE = 9.9;
 constexpr double TRANSITION_GAP_MAX = 10.2;
 constexpr double TRANSITION_HALFLIFE_MAX = 0.2;
+
+// Fork (fix-ki018-pose-seam-blend, task 2B.3): inertialization seam selection.
+// The population measurement (evidence/gap-histogram) shows the attributed and
+// green same-kind gap distributions overlap completely (median 2.97 vs 2.97,
+// ranges 2.08-8.27 vs 0.31-9.31): no positive gap threshold separates them, and
+// every measured switch is below the old 9.9 schedule window. The transition
+// mechanism is therefore uniform: every clip switch with an available gap takes
+// the published post-process inertialization offset decay (threshold 0.0); the
+// existing cross-fade remains untouched underneath for every seam. The 0.2 s
+// blend window is the published default (inertialization_policy.h), not fitted.
+constexpr double INERTIALIZATION_MIN_GAP = 0.0;
 
 PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64Array& p_playback_info, bool p_test_only) {
     PackedFloat32Array default_result;
@@ -343,6 +355,15 @@ void MMAnimationNode::_start_transition(const StringName p_animation, float p_ti
         return;
     }
 
+    // Fork (fix-ki018-pose-seam-blend): the transition serial/flag tell the
+    // fork's pose assembly that a clip switch started. The existing cross-fade
+    // path below is unchanged for every seam (the published post-process
+    // inertialization offset decays the residual discontinuity at the final
+    // presented pose; the startup transition with an empty current name is
+    // never inertialized and keeps the startup-snap path).
+    const bool inertialize = !_current_animation_info.name.is_empty() &&
+        mm_inertialization::should_inertialize(p_gap, INERTIALIZATION_MIN_GAP);
+
     if (!_current_animation_info.name.is_empty() && blending_enabled) {
         _prev_animation_queue.push_front(_current_animation_info);
     }
@@ -378,6 +399,8 @@ void MMAnimationNode::_start_transition(const StringName p_animation, float p_ti
         : 1.f;
     _current_animation_info.blend_halflife = static_cast<real_t>(adapt_halflife);
     _last_warp_offset = 0.0;
+    _inertialization_serial += 1;
+    _last_transition_inertialized = inertialize;
 }
 
 void MMAnimationNode::_wrap_time(AnimationInfo& p_info) {
@@ -647,6 +670,12 @@ void MMAnimationNode::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_last_decision_armed"), &MMAnimationNode::get_last_decision_armed);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "last_decision_reason"), "", "get_last_decision_reason");
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "last_decision_armed"), "", "get_last_decision_armed");
+    // Read-only inertialization switch diagnostics (fix-ki018-pose-seam-blend):
+    // the pose assembly reads the serial/flag after the mixer applies.
+    ClassDB::bind_method(D_METHOD("get_inertialization_serial"), &MMAnimationNode::get_inertialization_serial);
+    ClassDB::bind_method(D_METHOD("is_last_transition_inertialized"), &MMAnimationNode::is_last_transition_inertialized);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "inertialization_serial"), "", "get_inertialization_serial");
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "last_transition_inertialized"), "", "is_last_transition_inertialized");
 }
 
 Dictionary MMAnimationNode::get_debug_blend_state() const {

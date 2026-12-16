@@ -94,11 +94,13 @@ test_objects = [
     test_env.Object("bin/tests/obj/selection_decision", "src/selection_decision.cpp"),
     test_env.Object("bin/tests/obj/intent_delta", "src/intent_delta.cpp"),
     test_env.Object("bin/tests/obj/blend_policy", "src/blend_policy.cpp"),
+    test_env.Object("bin/tests/obj/inertialization_policy", "src/inertialization_policy.cpp"),
     test_env.Object("bin/tests/obj/query_driver_policy", "src/query_driver_policy.cpp"),
     test_env.Object("bin/tests/obj/test_main", "tests/test_main.cpp"),
     test_env.Object("bin/tests/obj/selection_decision_test", "tests/selection_decision_test.cpp"),
     test_env.Object("bin/tests/obj/intent_delta_test", "tests/intent_delta_test.cpp"),
     test_env.Object("bin/tests/obj/blend_policy_test", "tests/blend_policy_test.cpp"),
+    test_env.Object("bin/tests/obj/inertialization_policy_test", "tests/inertialization_policy_test.cpp"),
     test_env.Object("bin/tests/obj/query_driver_policy_test", "tests/query_driver_policy_test.cpp"),
     test_env.Object("bin/tests/obj/query_diagnostics_test", "tests/query_diagnostics_test.cpp"),
 ]

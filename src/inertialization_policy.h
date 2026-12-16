@@ -1,0 +1,104 @@
+#pragma once
+
+// Engine-free inertialization (pose-offset blending) policy math for the fork
+// (fix-ki018-pose-seam-blend, design D3, task 2B.2).
+//
+// Published algorithm: David Bollo, "Inertialization: High-Performance Animation
+// Transitions in Gears of War" (Microsoft / SIGGRAPH 2017 supplemental eq. 1-7).
+// At a clip switch the source-to-target bone offset and its initial velocity are
+// captured; the target clip alone plays and the offset decays on a quintic curve
+// with zero value/velocity/acceleration at the end of the blend window. Kept out
+// of the Godot nodes so the capture/decay/expiry contract is doctest-pinned.
+namespace mm_inertialization {
+
+// Published default transition duration (seconds); not tuned to regression cases.
+constexpr double DEFAULT_BLEND_TIME = 0.2;
+
+// Smallest magnitude treated as degenerate (axis/direction extraction guard).
+constexpr double MIN_OFFSET = 1e-6;
+constexpr double MIN_AXIS = 1e-8;
+
+// One scalar quintic inertialization curve (x0 >= 0, blends to 0 over [0, t1]).
+struct ScalarCurve {
+    double x0 = 0.0;
+    double v0 = 0.0;
+    double t1 = 0.0;
+    double a0 = 0.0;
+    double a = 0.0;
+    double b = 0.0;
+    double c = 0.0;
+
+    bool active() const { return t1 > 0.0; }
+    double duration() const { return t1; }
+    double value(double t) const;
+    double derivative(double t) const;
+};
+
+// Vector channel: fixed offset direction and a scalar magnitude curve.
+struct VectorCurve {
+    double direction[3] = { 0.0, 0.0, 0.0 };
+    ScalarCurve magnitude;
+};
+
+// Rotation channel: fixed axis and a scalar angle curve (radians).
+struct QuaternionCurve {
+    double axis[3] = { 0.0, 0.0, 1.0 };
+    ScalarCurve angle;
+};
+
+// Local bone transform; quaternion layout is x, y, z, w.
+struct PoseSample {
+    double pos[3] = { 0.0, 0.0, 0.0 };
+    double rot[4] = { 0.0, 0.0, 0.0, 1.0 };
+    double scale[3] = { 1.0, 1.0, 1.0 };
+};
+
+struct PoseOffset {
+    VectorCurve position;
+    VectorCurve scale;
+    QuaternionCurve rotation;
+    double end = 0.0;
+
+    bool active_at(double elapsed) const { return end > 0.0 && elapsed < end; }
+};
+
+// Build a scalar quintic for offset x0 >= 0 and initial velocity v0 (clamped to
+// <= 0 when moving away; duration shortened by the published -5*x0/v0 guard).
+ScalarCurve make_scalar_curve(double x0, double v0, double blend_time);
+
+// Offset/velocity capture for a vector channel (translation or additive scale).
+VectorCurve make_vector_curve(const double offset[3], const double source_velocity[3], double blend_time);
+
+// Evaluate the vector offset at t seconds after the switch (zero at/after t1).
+void evaluate_vector(const VectorCurve& curve, double t, double out[3]);
+
+// Offset/velocity capture for a local rotation. `primary` is the last displayed
+// source rotation, `secondary` the source rotation one frame earlier, `target`
+// the incoming clip's rotation at the switch.
+QuaternionCurve make_quaternion_curve(
+    const double primary[4],
+    const double secondary[4],
+    const double target[4],
+    double delta_time,
+    double blend_time);
+
+// Evaluate the decayed rotation offset and compose it onto the target rotation.
+void evaluate_quaternion(const QuaternionCurve& curve, double t, const double target[4], double out[4]);
+
+// Capture one bone's full transform offset at a switch.
+PoseOffset capture_pose_offset(
+    const PoseSample& primary,
+    const PoseSample& secondary,
+    const PoseSample& target,
+    double delta_time,
+    double blend_time);
+
+// Apply the offset at `elapsed` seconds after the switch to the target pose.
+// At/after the offset end the result is the pure target pose.
+PoseSample apply_pose_offset(const PoseOffset& offset, double elapsed, const PoseSample& target);
+
+// Seam selection predicate (pure): a non-negative gap at/above the documented
+// population threshold uses inertialization; lower/unknown gaps keep cross-fade.
+bool should_inertialize(double gap, double min_gap);
+
+} // namespace mm_inertialization
