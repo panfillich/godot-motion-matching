@@ -52,6 +52,7 @@ public:
     int32_t animation_class_id_at_pose(int32_t p_pose_index) const;
     bool is_transitional_animation(const String& p_animation) const;
     bool is_transitional_at_pose(int32_t p_pose_index) const;
+    bool is_steady_at_pose(int32_t p_pose_index) const;
     const std::vector<std::string>& animation_classes() const;
     const std::vector<bool>& animation_looping() const;
 

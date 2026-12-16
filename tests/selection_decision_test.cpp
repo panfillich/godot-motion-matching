@@ -484,3 +484,564 @@ TEST_CASE("steady_hold_filter counts zero on an empty role vector") {
     CHECK(filter.candidate_count == 0);
     CHECK(filter.admitted_indices.empty());
 }
+
+// --- Role-scoped take-commitment cadence (design D1/D2) --------------------
+
+namespace {
+
+// A moving Steady->Steady class challenge inside an active commitment window.
+DecisionInput committed_take_input() {
+    DecisionInput input = different_class_input();
+    input.commitment_active = true;
+    input.incumbent_steady = true;
+    input.challenger_steady = true;
+    input.deferred_command_flip = false;
+    return input;
+}
+
+} // namespace
+
+TEST_CASE("the take commitment window is the named 0.3 s constant") {
+    CHECK(TAKE_COMMITMENT_SECONDS == doctest::Approx(0.3));
+}
+
+TEST_CASE("hold fires on a live command flip inside the window") {
+    DecisionInput input = committed_take_input();
+    input.intent_changed = true;
+    input.command_flip = true;
+    input.dwell_count = 5;
+    input.dwell_required = 100;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::TakeCommitment);
+    CHECK(result.dwell_count == 0);
+    CHECK_FALSE(result.arm_commitment);
+    CHECK(result.deferred_command_flip); // command flip latched during the hold
+}
+
+TEST_CASE("hold does not fire on a tier-only change inside the window") {
+    DecisionInput input = committed_take_input();
+    input.intent_changed = true;
+    input.command_flip = false;
+    input.deferred_command_flip = false;
+    input.dwell_count = 5;
+    input.dwell_required = 100;
+
+    const DecisionResult active = decide(input);
+    input.commitment_active = false;
+    const DecisionResult inactive = decide(input);
+    CHECK(active.decision == Decision::Transition);
+    CHECK(active.reason == Reason::IntentChangeBypass); // branch 5 bypass is frozen
+    CHECK(active.reason != Reason::TakeCommitment);
+    CHECK(active.decision == inactive.decision);
+    CHECK(active.reason == inactive.reason);
+    CHECK(active.dwell_count == inactive.dwell_count);
+    CHECK_FALSE(active.arm_commitment); // tier-only acceptance arms nothing
+    CHECK_FALSE(inactive.arm_commitment);
+}
+
+TEST_CASE("hold does not fire on a cost-driven challenger inside the window") {
+    DecisionInput input = committed_take_input();
+    input.intent_changed = false;
+    input.dwell_required = 100;
+
+    // The cost-driven challenger is kept by hysteresis while the window is
+    // active; the result must be exactly what commitment_active=false returns.
+    const DecisionResult active = decide(input);
+    input.commitment_active = false;
+    const DecisionResult inactive = decide(input);
+    CHECK(active.decision == Decision::Keep);
+    CHECK(active.reason == Reason::HysteresisDwell);
+    CHECK(active.reason != Reason::TakeCommitment);
+    CHECK(active.decision == inactive.decision);
+    CHECK(active.reason == inactive.reason);
+    CHECK(active.dwell_count == inactive.dwell_count);
+    CHECK(active.deferred_command_flip == inactive.deferred_command_flip);
+    CHECK_FALSE(active.deferred_command_flip);
+
+    // When the dwell completes inside the active window, the transition also
+    // matches the commitment-inactive result (same decision, reason and arming).
+    input.commitment_active = true;
+    input.dwell_count = 1;
+    input.dwell_required = 2;
+    const DecisionResult active_win = decide(input);
+    input.commitment_active = false;
+    const DecisionResult inactive_win = decide(input);
+    CHECK(active_win.decision == Decision::Transition);
+    CHECK(active_win.decision == inactive_win.decision);
+    CHECK(active_win.reason == inactive_win.reason);
+    CHECK(active_win.arm_commitment == inactive_win.arm_commitment);
+}
+
+TEST_CASE("hold fires on a latched command flip with a quiet current query") {
+    DecisionInput input = committed_take_input();
+    input.intent_changed = false;
+    input.command_flip = false;
+    input.deferred_command_flip = true;
+    input.dwell_count = 5;
+    input.dwell_required = 100;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::TakeCommitment);
+    CHECK(result.dwell_count == 0);
+    CHECK_FALSE(result.arm_commitment);
+    CHECK(result.deferred_command_flip);
+}
+
+TEST_CASE("an inactive commitment window passes a command flip through and re-arms") {
+    DecisionInput input = committed_take_input();
+    input.commitment_active = false;
+    input.intent_changed = true;
+    input.command_flip = true;
+    input.deferred_command_flip = false;
+    input.dwell_required = 100;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::IntentChangeBypass);
+    CHECK(result.arm_commitment); // the command-flip-driven acceptance re-arms the window
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("an inactive commitment window lets the steady-to-steady take transition") {
+    DecisionInput input = committed_take_input();
+    input.commitment_active = false;
+    input.intent_changed = true;
+    input.dwell_required = 10;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::IntentChangeBypass);
+}
+
+TEST_CASE("zero intent bypasses the commitment hold") {
+    DecisionInput input = committed_take_input();
+    input.moving_intent = false;
+    input.intent_changed = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::IntentChangeBypass);
+}
+
+TEST_CASE("the rest bypass takes precedence over the commitment hold") {
+    DecisionInput input = committed_take_input();
+    input.moving_intent = false;
+    input.rest_class_constraint = true;
+    input.challenger_is_rest = true;
+    input.challenger_transitional = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::RestClassBypass);
+}
+
+TEST_CASE("a non-steady incumbent never holds the challenger") {
+    DecisionInput input = committed_take_input();
+    input.incumbent_steady = false;
+    input.incumbent_transitional = true; // handoff path bypasses hysteresis too
+    input.intent_changed = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::ClassChange);
+}
+
+TEST_CASE("a non-steady challenger is never held by the commitment window") {
+    DecisionInput input = committed_take_input();
+    input.challenger_steady = false;
+    input.challenger_transitional = true; // stop/idle challenger under moving intent
+    input.intent_changed = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::IntentChangeBypass);
+}
+
+TEST_CASE("a same-class correction is not held by the commitment window") {
+    DecisionInput input = committed_take_input();
+    input.is_same_class = true;
+    input.is_same_animation = false;
+    input.intent_changed = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::PhaseCorrection);
+    CHECK(result.reason == Reason::PhaseCorrection);
+    CHECK_FALSE(result.arm_commitment);
+}
+
+TEST_CASE("a command-flip-driven commitment hold resets dwell progress") {
+    DecisionInput input = committed_take_input();
+    input.intent_changed = true;
+    input.command_flip = true;
+    input.dwell_count = 7;
+    input.dwell_required = 100;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::TakeCommitment);
+    CHECK(result.dwell_count == 0);
+}
+
+TEST_CASE("arming happens only on an accepted command-flip-driven moving steady-to-steady class transition") {
+    DecisionInput input = committed_take_input();
+    input.commitment_active = false;
+    input.intent_changed = true;
+    input.command_flip = true;
+    input.dwell_required = 1;
+
+    const DecisionResult accepted = decide(input);
+    CHECK(accepted.decision == Decision::Transition);
+    CHECK(accepted.reason == Reason::IntentChangeBypass);
+    CHECK(accepted.arm_commitment);
+    CHECK_FALSE(accepted.deferred_command_flip);
+
+    DecisionInput not_moving = input;
+    not_moving.moving_intent = false;
+    CHECK_FALSE(decide(not_moving).arm_commitment);
+
+    DecisionInput non_steady_incumbent = input;
+    non_steady_incumbent.incumbent_steady = false;
+    CHECK_FALSE(decide(non_steady_incumbent).arm_commitment);
+
+    DecisionInput non_steady_challenger = input;
+    non_steady_challenger.challenger_steady = false;
+    CHECK_FALSE(decide(non_steady_challenger).arm_commitment);
+
+    DecisionInput held = committed_take_input();
+    held.intent_changed = true;
+    held.command_flip = true;
+    const DecisionResult kept = decide(held);
+    CHECK(kept.decision == Decision::Keep);
+    CHECK(kept.reason == Reason::TakeCommitment);
+    CHECK_FALSE(kept.arm_commitment);
+
+    DecisionInput phase = committed_take_input();
+    phase.is_same_class = true;
+    phase.is_same_animation = false;
+    phase.intent_changed = true;
+    phase.command_flip = true;
+    const DecisionResult correction = decide(phase);
+    CHECK(correction.decision == Decision::PhaseCorrection);
+    CHECK_FALSE(correction.arm_commitment);
+}
+
+TEST_CASE("arm requires a command-flip-driven acceptance") {
+    // Cost-driven acceptance: hysteresis accepts, but nothing arms.
+    DecisionInput cost = committed_take_input();
+    cost.commitment_active = false;
+    cost.intent_changed = false;
+    cost.command_flip = false;
+    cost.deferred_command_flip = false;
+    cost.dwell_required = 1;
+    const DecisionResult cost_accept = decide(cost);
+    CHECK(cost_accept.decision == Decision::Transition);
+    CHECK(cost_accept.reason == Reason::HysteresisSatisfied);
+    CHECK_FALSE(cost_accept.arm_commitment);
+
+    // Tier-only acceptance: branch 5 bypasses the dwell, but nothing arms.
+    DecisionInput tier = cost;
+    tier.intent_changed = true;
+    tier.command_flip = false;
+    const DecisionResult tier_accept = decide(tier);
+    CHECK(tier_accept.decision == Decision::Transition);
+    CHECK(tier_accept.reason == Reason::IntentChangeBypass);
+    CHECK_FALSE(tier_accept.arm_commitment);
+
+    // Live command-flip-driven acceptance arms.
+    DecisionInput flip = tier;
+    flip.command_flip = true;
+    const DecisionResult flip_accept = decide(flip);
+    CHECK(flip_accept.decision == Decision::Transition);
+    CHECK(flip_accept.arm_commitment);
+
+    // Latched command flip at expiry arms.
+    DecisionInput latched = cost;
+    latched.deferred_command_flip = true;
+    const DecisionResult latched_accept = decide(latched);
+    CHECK(latched_accept.decision == Decision::Transition);
+    CHECK(latched_accept.reason == Reason::IntentChangeBypass);
+    CHECK(latched_accept.arm_commitment);
+}
+
+TEST_CASE("the deferred command-flip latch sets, persists across holds and keeps while active") {
+    DecisionInput input = committed_take_input();
+    input.intent_changed = true;
+    input.command_flip = true;
+    const DecisionResult held = decide(input);
+    CHECK(held.decision == Decision::Keep);
+    CHECK(held.deferred_command_flip);
+
+    // A later hold with no new command flip carries the latched flag forward.
+    input.intent_changed = false;
+    input.command_flip = false;
+    input.deferred_command_flip = held.deferred_command_flip;
+    const DecisionResult second_hold = decide(input);
+    CHECK(second_hold.decision == Decision::Keep);
+    CHECK(second_hold.deferred_command_flip);
+
+    // A Keep inside the active window with no hold (same animation and time)
+    // keeps the latch too.
+    DecisionInput same_clip = committed_take_input();
+    same_clip.is_same_class = true;
+    same_clip.is_same_animation = true;
+    same_clip.is_same_time = true;
+    same_clip.deferred_command_flip = true;
+    const DecisionResult kept = decide(same_clip);
+    CHECK(kept.decision == Decision::Keep);
+    CHECK(kept.deferred_command_flip);
+}
+
+TEST_CASE("the deferred latch is consumed as an intent bypass once the window expires") {
+    DecisionInput input = committed_take_input();
+    input.commitment_active = false;
+    input.deferred_command_flip = true;
+    input.intent_changed = false;
+    input.dwell_required = 100;
+    input.dwell_count = 4;
+    input.challenger_cost = 9.0f; // would lose on cost; the latched bypass wins
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::IntentChangeBypass);
+    CHECK(result.dwell_count == 0);
+    CHECK_FALSE(result.deferred_command_flip);
+
+    // With no latch left the next query falls back to the normal hysteresis.
+    input.deferred_command_flip = result.deferred_command_flip;
+    input.dwell_count = 0;
+    const DecisionResult next = decide(input);
+    CHECK(next.decision == Decision::Keep);
+    CHECK(next.reason == Reason::HysteresisDwell);
+}
+
+TEST_CASE("a hold latch persists across an inactive same-class Keep until the steady transition consumes it") {
+    // A command flip during an active hold sets the latch.
+    DecisionInput held_flip = committed_take_input();
+    held_flip.intent_changed = true;
+    held_flip.command_flip = true;
+    const DecisionResult held = decide(held_flip);
+    CHECK(held.decision == Decision::Keep);
+    CHECK(held.reason == Reason::TakeCommitment);
+    CHECK(held.deferred_command_flip);
+
+    // After the window expires a same-class Keep must not swallow the latch.
+    DecisionInput same_class = committed_take_input();
+    same_class.commitment_active = false;
+    same_class.is_same_class = true;
+    same_class.is_same_animation = true;
+    same_class.is_same_time = true;
+    same_class.deferred_command_flip = held.deferred_command_flip;
+    const DecisionResult kept = decide(same_class);
+    CHECK(kept.decision == Decision::Keep);
+    CHECK(kept.deferred_command_flip);
+
+    // The next class-different query consumes the pending flip through the
+    // frozen intent bypass, arms the window and clears the latch.
+    DecisionInput accepted = committed_take_input();
+    accepted.commitment_active = false;
+    accepted.dwell_count = 4;
+    accepted.dwell_required = 100;
+    accepted.deferred_command_flip = kept.deferred_command_flip;
+    const DecisionResult transition = decide(accepted);
+    CHECK(transition.decision == Decision::Transition);
+    CHECK(transition.reason == Reason::IntentChangeBypass);
+    CHECK(transition.arm_commitment);
+    CHECK_FALSE(transition.deferred_command_flip);
+
+    // The following live command flip inside the armed window is held.
+    DecisionInput flip = committed_take_input();
+    flip.commitment_active = true;
+    flip.intent_changed = true;
+    flip.command_flip = true;
+    const DecisionResult held_again = decide(flip);
+    CHECK(held_again.decision == Decision::Keep);
+    CHECK(held_again.reason == Reason::TakeCommitment);
+    CHECK(held_again.deferred_command_flip);
+}
+
+TEST_CASE("a non-moving intent drops a pending command-flip latch") {
+    DecisionInput input = committed_take_input();
+    input.commitment_active = false;
+    input.moving_intent = false;
+    input.deferred_command_flip = true;
+    const DecisionResult result = decide(input);
+    CHECK_FALSE(result.deferred_command_flip);
+}
+
+TEST_CASE("expiry acceptance holds the following live command flip through the window") {
+    DecisionInput expiry = committed_take_input();
+    expiry.commitment_active = false;
+    expiry.deferred_command_flip = true;
+    const DecisionResult accepted = decide(expiry);
+    CHECK(accepted.decision == Decision::Transition);
+    CHECK(accepted.reason == Reason::IntentChangeBypass);
+    CHECK(accepted.arm_commitment);
+    CHECK_FALSE(accepted.deferred_command_flip);
+
+    DecisionInput flip = committed_take_input();
+    flip.commitment_active = true;
+    flip.intent_changed = true;
+    flip.command_flip = true;
+    flip.deferred_command_flip = accepted.deferred_command_flip;
+    const DecisionResult held = decide(flip);
+    CHECK(held.decision == Decision::Keep);
+    CHECK(held.reason == Reason::TakeCommitment);
+    CHECK(held.arm_commitment == false);
+    CHECK(held.deferred_command_flip);
+
+    // The latched flip stays held on subsequent in-window queries until expiry.
+    DecisionInput quiet = committed_take_input();
+    quiet.commitment_active = true;
+    quiet.deferred_command_flip = held.deferred_command_flip;
+    const DecisionResult still_held = decide(quiet);
+    CHECK(still_held.decision == Decision::Keep);
+    CHECK(still_held.reason == Reason::TakeCommitment);
+    CHECK(still_held.deferred_command_flip);
+
+    DecisionInput after_expiry = committed_take_input();
+    after_expiry.commitment_active = false;
+    after_expiry.deferred_command_flip = still_held.deferred_command_flip;
+    const DecisionResult final_transition = decide(after_expiry);
+    CHECK(final_transition.decision == Decision::Transition);
+    CHECK(final_transition.reason == Reason::IntentChangeBypass);
+    CHECK(final_transition.arm_commitment);
+    CHECK_FALSE(final_transition.deferred_command_flip);
+}
+
+TEST_CASE("the deferred latch clears on an accepted transition") {
+    DecisionInput input = committed_take_input();
+    input.commitment_active = false;
+    input.deferred_command_flip = true;
+    input.dwell_required = 1;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.arm_commitment);
+    CHECK_FALSE(result.deferred_command_flip);
+}
+
+TEST_CASE("stable intent invariance: cost-driven challengers never trigger TakeCommitment") {
+    DecisionInput input = committed_take_input();
+    input.dwell_required = 5;
+    int dwell = 0;
+    bool saw_transition = false;
+    for (int tick = 0; tick < 8; ++tick) {
+        input.dwell_count = dwell;
+        input.commitment_active = true;
+        const DecisionResult active = decide(input);
+        input.commitment_active = false;
+        const DecisionResult inactive = decide(input);
+        CHECK(active.decision == inactive.decision);
+        CHECK(active.reason == inactive.reason);
+        CHECK(active.dwell_count == inactive.dwell_count);
+        CHECK(active.arm_commitment == inactive.arm_commitment);
+        CHECK(active.deferred_command_flip == inactive.deferred_command_flip);
+        CHECK(active.reason != Reason::TakeCommitment);
+        if (active.decision == Decision::Transition) {
+            saw_transition = true;
+            break;
+        }
+        dwell = active.dwell_count;
+    }
+    CHECK(saw_transition);
+}
+
+TEST_CASE("an isolated command flip outside an active window is transparent and leaves no latch") {
+    DecisionInput input = committed_take_input();
+    input.commitment_active = false;
+    input.command_flip = true;
+    input.deferred_command_flip = false;
+    input.intent_changed = false;
+    input.dwell_count = 1;
+    input.dwell_required = 100;
+
+    const DecisionResult kept = decide(input);
+    CHECK(kept.decision == Decision::Keep);
+    CHECK(kept.reason == Reason::HysteresisDwell);
+    CHECK_FALSE(kept.arm_commitment);
+    CHECK_FALSE(kept.deferred_command_flip);
+
+    // Identical to the cadence-free gate (no flip, no latch).
+    DecisionInput baseline = input;
+    baseline.command_flip = false;
+    const DecisionResult reference = decide(baseline);
+    CHECK(kept.decision == reference.decision);
+    CHECK(kept.reason == reference.reason);
+    CHECK(kept.dwell_count == reference.dwell_count);
+    CHECK(kept.arm_commitment == reference.arm_commitment);
+    CHECK(kept.deferred_command_flip == reference.deferred_command_flip);
+}
+
+TEST_CASE("a handoff-consumed command flip is dropped without an active commitment and preserved while active") {
+    DecisionInput input = different_class_input();
+    input.moving_intent = true;
+    input.incumbent_steady = false;
+    input.incumbent_transitional = true;
+    input.challenger_steady = true;
+    input.commitment_active = false;
+    input.command_flip = true;
+    input.deferred_command_flip = false;
+
+    const DecisionResult dropped = decide(input);
+    CHECK(dropped.decision == Decision::Transition);
+    CHECK_FALSE(dropped.arm_commitment);
+    CHECK_FALSE(dropped.deferred_command_flip);
+
+    input.commitment_active = true;
+    const DecisionResult preserved = decide(input);
+    CHECK(preserved.decision == Decision::Transition);
+    CHECK_FALSE(preserved.arm_commitment);
+    CHECK(preserved.deferred_command_flip);
+
+    // A previously latched flip consumed by a non-arming handoff without an
+    // active commitment is dropped too (no isolated carry-forward).
+    DecisionInput latched = input;
+    latched.commitment_active = false;
+    latched.command_flip = false;
+    latched.deferred_command_flip = true;
+    const DecisionResult dropped_latched = decide(latched);
+    CHECK(dropped_latched.decision == Decision::Transition);
+    CHECK_FALSE(dropped_latched.deferred_command_flip);
+}
+
+TEST_CASE("the commitment inactive branch order is unchanged") {
+    // With commitment_active=false, incumbent/challenger steady only affect the
+    // arming output; every existing decision branch evaluates as before.
+    DecisionInput input = different_class_input();
+    input.incumbent_steady = true;
+    input.challenger_steady = true;
+    input.dwell_required = 3;
+
+    const DecisionResult first = decide(input);
+    CHECK(first.decision == Decision::Keep);
+    CHECK(first.reason == Reason::HysteresisDwell);
+    CHECK(first.dwell_count == 1);
+
+    input.dwell_count = first.dwell_count;
+    const DecisionResult second = decide(input);
+    CHECK(second.decision == Decision::Keep);
+    CHECK(second.dwell_count == 2);
+
+    input.dwell_count = second.dwell_count;
+    const DecisionResult third = decide(input);
+    CHECK(third.decision == Decision::Transition);
+    CHECK(third.reason == Reason::HysteresisSatisfied);
+    CHECK(third.dwell_count == 3);
+    // R1 arm scoping: a cost-driven acceptance (no command flip) arms nothing.
+    CHECK_FALSE(third.arm_commitment);
+}

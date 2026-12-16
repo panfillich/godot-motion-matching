@@ -1,5 +1,6 @@
 #include "query_driver_policy.h"
 
+#include "intent_delta.h"
 #include "selection_decision.h"
 
 #include <godot_cpp/core/math.hpp>
@@ -209,6 +210,9 @@ void QueryPolicy::reset() {
     _aim_rate_deg = 0.0;
     _query_count = 0;
     _last = QueryResult();
+    _prev_command_local = Vector3();
+    _has_prev_command_local = false;
+    _command_flip = false;
 }
 
 void QueryPolicy::_update_turn_in_place(const CapsuleState& p_state) {
@@ -231,6 +235,25 @@ const QueryResult& QueryPolicy::submit(const CapsuleState& p_state, double p_del
     sample.yaw = static_cast<float>(p_state.body_yaw);
     sample.on_floor = true;
     _write = (_write + 1) % HISTORY_CAPACITY;
+
+    // Per-tick command-flip edge (design D1): the body-frame commanded target
+    // direction, evaluated with the frozen mm_intent sector detector. Overwrite
+    // per tick, never latch — the node accumulates and consumes on a query.
+    // Equivalent to Basis(Vector3(0,1,0), body_yaw).transposed().xform(target)
+    // without pulling Basis.cpp into the engine-free test target.
+    const float yaw = static_cast<float>(p_state.body_yaw);
+    const float cosine = static_cast<float>(std::cos(yaw));
+    const float sine = static_cast<float>(std::sin(yaw));
+    const Vector3& target = p_state.target_velocity;
+    const Vector3 command_local(
+        cosine * target.x - sine * target.z,
+        target.y,
+        sine * target.x + cosine * target.z);
+    const mm_intent::Delta command_delta =
+        mm_intent::compute(_prev_command_local, command_local, _has_prev_command_local);
+    _command_flip = command_delta.sector_changed;
+    _prev_command_local = command_local;
+    _has_prev_command_local = true;
 
     const double step = 1.0 / QUERY_RATE_HZ;
     _accumulator += p_delta;

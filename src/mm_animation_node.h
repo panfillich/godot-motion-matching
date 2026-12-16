@@ -48,6 +48,11 @@ public:
     int64_t get_last_query_total_usec() const { return _last_query_total_usec; }
     int get_last_query_path() const { return _last_query_path; }
     int get_last_query_candidate_count() const { return _last_query_candidate_count; }
+    // Read-only selection-gate diagnostics (change pivot-command-flip-cadence-
+    // trigger): the last deciding executed query's reason and arm verdict.
+    // SELECTION_NOT_APPLICABLE before the first deciding query.
+    int get_last_decision_reason() const { return _last_decision_reason; }
+    bool get_last_decision_armed() const { return _last_decision_armed; }
 
     virtual PackedFloat32Array _process_animation_node(const PackedFloat64Array& p_playback_info, bool p_test_only);
     virtual Array _get_parameter_list() const override;
@@ -105,9 +110,19 @@ private:
     int64_t _last_query_total_usec{0};
     int _last_query_path{mm_query_diag::CANDIDATES_NOT_APPLICABLE};
     int _last_query_candidate_count{mm_query_diag::CANDIDATES_NOT_APPLICABLE};
+    int _last_decision_reason{mm_query_diag::SELECTION_NOT_APPLICABLE};
+    bool _last_decision_armed{false};
     float _time_since_last_query{0.f};
     // Last query's class-change dwell progress and the intent it was evaluated for.
     int _class_change_dwell_count{0};
+    // Role-scoped take-commitment cadence (design D1/D2): remaining seconds of
+    // the window armed by an accepted command-flip-driven Steady->Steady
+    // transition, the latch for a command flip that landed during a hold, and
+    // the per-tick command-flip accumulate/consume latch. State accumulated
+    // from the fixed-tick delta; the pure gate decides.
+    double _take_commitment_time{0.0};
+    bool _deferred_command_flip{false};
+    bool _pending_command_flip{false};
     Vector3 _query_intent_velocity;
     bool _has_query_intent{false};
     // Seconds the current intent has stayed steady (reset on every intent

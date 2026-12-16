@@ -22,6 +22,24 @@ enum SearchPath {
 // every diagnostic before the first executed query.
 constexpr int CANDIDATES_NOT_APPLICABLE = -1;
 
+// Pinned mirror of mm_selection::Reason (change
+// `pivot-command-flip-cadence-trigger`, design D4). Explicit values match the
+// gate's declaration order; a renumbering of either side is a contract break
+// (the doctest static_asserts the pairing). Never renumber.
+enum SelectionReason {
+    SELECTION_NOT_APPLICABLE = -1,
+    SELECTION_NONE = 0,
+    SELECTION_PHASE_CORRECTION = 1,
+    SELECTION_CLASS_CHANGE = 2,
+    SELECTION_INTENT_CHANGE_BYPASS = 3,
+    SELECTION_HYSTERESIS_DWELL = 4,
+    SELECTION_HYSTERESIS_SATISFIED = 5,
+    SELECTION_STEADY_HOLD_TRANSITIONAL_CHALLENGER = 6,
+    SELECTION_ZERO_INTENT_START = 7,
+    SELECTION_REST_CLASS_BYPASS = 8,
+    SELECTION_TAKE_COMMITMENT = 9,
+};
+
 } // namespace mm_query_diag
 
 #endif // MM_QUERY_DIAGNOSTICS_H

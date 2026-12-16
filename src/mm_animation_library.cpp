@@ -124,6 +124,18 @@ bool MMAnimationLibrary::is_transitional_at_pose(int32_t p_pose_index) const {
     return _cache_transitional[static_cast<size_t>(animation_index)];
 }
 
+bool MMAnimationLibrary::is_steady_at_pose(int32_t p_pose_index) const {
+    _ensure_animation_cache();
+    if (p_pose_index < 0 || p_pose_index >= db_anim_index.size()) {
+        return false;
+    }
+    const int32_t animation_index = db_anim_index[p_pose_index];
+    if (animation_index < 0 || static_cast<size_t>(animation_index) >= _cache_roles.size()) {
+        return false;
+    }
+    return _cache_roles[static_cast<size_t>(animation_index)] == mm_selection::ClassRole::Steady;
+}
+
 const std::vector<std::string>& MMAnimationLibrary::animation_classes() const {
     _ensure_animation_cache();
     return _cache_classes;

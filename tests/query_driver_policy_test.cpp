@@ -477,6 +477,114 @@ TEST_CASE("a transitional movement class is a move handoff") {
 }
 
 
+// Command-flip edge detection (change `pivot-command-flip-cadence-trigger`,
+// design D1/D3): per-tick edge on the body-frame commanded target direction,
+// reusing the frozen `mm_intent` sector thresholds. First submit never flips;
+// the per-tick value is overwritten on every submit (never latched).
+
+namespace {
+mm_driver::CapsuleState command_state(float p_x, float p_z, double p_body_yaw = 0.0) {
+    mm_driver::CapsuleState state;
+    state.intent_zero = false;
+    state.body_yaw = p_body_yaw;
+    state.target_velocity = Vector3(p_x, 0.f, p_z);
+    return state;
+}
+} // namespace
+
+TEST_CASE("command flip fires on a threshold-exceeding one-tick direction step") {
+    mm_driver::QueryPolicy policy;
+    const double delta = 1.0 / 60.0;
+    policy.submit(command_state(0.f, 1.f), delta);
+    CHECK_FALSE(policy.command_flip());
+    // 30 degrees in one tick: above the frozen 20-degree sector limit.
+    policy.submit(command_state(0.5f, 0.8660254f), delta);
+    CHECK(policy.command_flip());
+}
+
+TEST_CASE("command flip does not fire on a sub-threshold direction step") {
+    mm_driver::QueryPolicy policy;
+    const double delta = 1.0 / 60.0;
+    policy.submit(command_state(0.f, 1.f), delta);
+    // 10 degrees in one tick: below the frozen 20-degree sector limit.
+    policy.submit(command_state(0.1736482f, 0.9848078f), delta);
+    CHECK_FALSE(policy.command_flip());
+}
+
+TEST_CASE("command flip does not fire when either sample is below the start/stop epsilon") {
+    mm_driver::QueryPolicy policy;
+    const double delta = 1.0 / 60.0;
+    policy.submit(command_state(0.f, 1.f), delta);
+    // Current sample below 0.05 m/s: stopped edge, not a direction flip.
+    policy.submit(command_state(0.f, 0.04f), delta);
+    CHECK_FALSE(policy.command_flip());
+    // Previous sample below the epsilon: started edge, not a direction flip.
+    policy.submit(command_state(1.f, 0.f), delta);
+    CHECK_FALSE(policy.command_flip());
+    // Previous sample exactly at the epsilon is not moving (strictly above).
+    policy.submit(command_state(0.05f, 0.f), delta);
+    CHECK_FALSE(policy.command_flip());
+}
+
+TEST_CASE("the first submit never reports a command flip") {
+    mm_driver::QueryPolicy policy;
+    policy.submit(command_state(0.f, 1.f), 1.0 / 60.0);
+    CHECK_FALSE(policy.command_flip());
+}
+
+TEST_CASE("command flip is the edge of this tick and is overwritten every submit") {
+    mm_driver::QueryPolicy policy;
+    const double delta = 1.0 / 60.0;
+    policy.submit(command_state(0.f, 1.f), delta);
+    CHECK_FALSE(policy.command_flip());
+    policy.submit(command_state(1.f, 0.f), delta);
+    CHECK(policy.command_flip());
+    // The same command on the following tick is not a new flip.
+    policy.submit(command_state(1.f, 0.f), delta);
+    CHECK_FALSE(policy.command_flip());
+    // A sub-threshold step does not latch the previous edge.
+    policy.submit(command_state(0.9848078f, 0.1736482f), delta);
+    CHECK_FALSE(policy.command_flip());
+}
+
+TEST_CASE("gradual body rotation at 9 degrees per tick never reports a command flip") {
+    mm_driver::QueryPolicy policy;
+    const double delta = 1.0 / 60.0;
+    const double step = 9.0 * Math_PI / 180.0;
+    for (int tick = 0; tick < 40; ++tick) {
+        const double yaw = static_cast<double>(tick) * step;
+        policy.submit(command_state(0.f, 1.f, yaw), delta);
+        CHECK_FALSE(policy.command_flip());
+    }
+}
+
+TEST_CASE("an aim step that rotates the commanded direction reports one command flip") {
+    mm_driver::QueryPolicy policy;
+    const double delta = 1.0 / 60.0;
+    policy.submit(command_state(0.f, 1.f), delta);
+    policy.submit(command_state(0.f, 1.f), delta);
+    CHECK_FALSE(policy.command_flip());
+    // A one-tick 180-degree commanded world direction step.
+    policy.submit(command_state(0.f, -1.f), delta);
+    CHECK(policy.command_flip());
+    // Held after the step: the flip fires once, not on subsequent ticks.
+    policy.submit(command_state(0.f, -1.f), delta);
+    CHECK_FALSE(policy.command_flip());
+}
+
+TEST_CASE("reset clears the command-flip state and the previous sample") {
+    mm_driver::QueryPolicy policy;
+    const double delta = 1.0 / 60.0;
+    policy.submit(command_state(0.f, 1.f), delta);
+    policy.submit(command_state(1.f, 0.f), delta);
+    CHECK(policy.command_flip());
+    policy.reset();
+    CHECK_FALSE(policy.command_flip());
+    // After reset the next sample is a first submission again: never a flip.
+    policy.submit(command_state(0.f, 1.f), delta);
+    CHECK_FALSE(policy.command_flip());
+}
+
 TEST_CASE("the shipped offset params keep the offset identically zero") {
     mm_driver::OffsetState offset;
     mm_driver::OffsetParams params; // 0 radius, 0 yaw limit: the shipped values.

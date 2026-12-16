@@ -14,6 +14,8 @@
 // runs), while yaw angles, the history clock, the accumulator and the aim rate
 // are `double` because GDScript's `float` is a double.
 
+#include "intent_delta.h"
+
 #include <godot_cpp/variant/vector3.hpp>
 
 #include <array>
@@ -180,6 +182,9 @@ public:
     double history_clock() const { return _clock; }
     double accumulator() const { return _accumulator; }
     int query_count() const { return _query_count; }
+    // Per-tick command-flip edge of the last submit (design D1/D2). Overwrite,
+    // never latch: the node accumulates across ticks and consumes on query.
+    bool command_flip() const { return _command_flip; }
 
 private:
     void _update_turn_in_place(const CapsuleState& p_state);
@@ -193,6 +198,9 @@ private:
     double _aim_rate_deg = 0.0;
     int _query_count = 0;
     QueryResult _last;
+    Vector3 _prev_command_local;
+    bool _has_prev_command_local = false;
+    bool _command_flip = false;
 };
 
 } // namespace mm_driver

@@ -43,6 +43,38 @@ DecisionResult decide(const DecisionInput& p_input) {
     // without it the restricted query would keep presenting the stop take.
     const bool rest_bypass = should_transition && p_input.rest_class_constraint &&
         p_input.challenger_is_rest && p_input.has_current_class && !p_input.is_same_class;
+
+    // 4b. Role-scoped take-commitment hold (design D1/D2, command-truth trigger
+    // basis): oscillation is the command-level direction flip, not the
+    // aggregate intent_changed (which also fires on tier ramps and
+    // trajectory-tail lag). Inside the window armed by an accepted
+    // command-flip-driven Steady->Steady transition, hold only a challenger
+    // that is itself command-flip-driven (live flip or latched flip); a
+    // cost/hysteresis-driven challenger under a stable command and a tier-only
+    // intent change are never held and are decided exactly as with the
+    // commitment inactive. A command flip that lands during the hold is
+    // latched and consumed as an IntentChangeBypass on the first query after
+    // expiry.
+    const bool hold_trigger =
+        p_input.command_flip || p_input.deferred_command_flip;
+    const bool effective_flip = hold_trigger;
+    const bool commitment_hold = should_transition && p_input.commitment_active &&
+        p_input.has_current_class && !p_input.is_same_class && p_input.moving_intent &&
+        p_input.incumbent_steady && p_input.challenger_steady && !rest_bypass &&
+        hold_trigger;
+    if (commitment_hold) {
+        DecisionResult hold;
+        hold.decision = Decision::Keep;
+        hold.reason = Reason::TakeCommitment;
+        hold.dwell_count = 0;
+        hold.arm_commitment = false;
+        hold.deferred_command_flip =
+            p_input.deferred_command_flip || p_input.command_flip;
+        return hold;
+    }
+
+    const bool effective_intent_changed =
+        p_input.intent_changed || p_input.deferred_command_flip;
     if (rest_bypass) {
         result.dwell_count = 0;
         result.reason = Reason::RestClassBypass;
@@ -53,7 +85,7 @@ DecisionResult decide(const DecisionInput& p_input) {
         // beats its last query cost by the margin for the configured dwell.
         // Same-class phase corrections and a real intent change bypass the dwell. A
         // transitional incumbent is bypassed only while the intent is moving.
-        if (p_input.intent_changed) {
+        if (effective_intent_changed) {
             result.dwell_count = 0;
             result.reason = Reason::IntentChangeBypass;
         } else {
@@ -92,6 +124,32 @@ DecisionResult decide(const DecisionInput& p_input) {
         if (result.reason == Reason::None) {
             result.reason = Reason::ClassChange;
         }
+    }
+
+    // R1 (arm scoping): only a transition that consumed a command-flip-driven
+    // intent change arms the window; cost-driven and tier-driven acceptances
+    // arm nothing.
+    result.arm_commitment = (result.decision == Decision::Transition) &&
+        p_input.moving_intent && p_input.incumbent_steady && p_input.challenger_steady &&
+        effective_flip;
+    // The latch is set by a command flip that lands while the commitment is
+    // active (even on a same-class Keep where no hold fires), persists across
+    // Keeps/same-class phase corrections until the class transition that
+    // consumes it (steady->steady transitions then arm on it), and a
+    // non-moving intent drops it. D3b (lifecycle transparency): a handoff-
+    // consumed flip is preserved only while a commitment is active; an
+    // isolated flip outside a rapid series is not carried forward.
+    if (result.decision == Decision::Transition) {
+        result.deferred_command_flip =
+            (p_input.commitment_active && effective_flip && !result.arm_commitment &&
+                p_input.moving_intent)
+                ? (p_input.deferred_command_flip || p_input.command_flip)
+                : false;
+    } else if (p_input.moving_intent) {
+        result.deferred_command_flip = p_input.deferred_command_flip ||
+            (p_input.commitment_active && p_input.command_flip);
+    } else {
+        result.deferred_command_flip = false;
     }
 
     return result;

@@ -376,6 +376,7 @@ void MMQueryDriver::_submit_query(const mm_driver::QueryResult& p_result) {
     // Rewritten every submission, so the constraint cannot stick after the gate
     // lifts (design D1).
     query_input->rest_class_constraint = p_result.idle_bias;
+    query_input->command_flip = _policy.command_flip();
     // The pose feature reads the raw mixer-output snapshot (KI-043), sampled by
     // the character before any presentation modifier writes the skeleton. Proxy
     // mode samples its own skeleton: no body and no modifiers exist there.
@@ -525,6 +526,7 @@ void MMQueryDriver::_capture_snapshot(const mm_driver::QueryResult& p_result) {
     _last_query_snapshot["pose_sample"] = _pose_sample_label();
     _last_query_snapshot["raw_pose_updates"] = get_raw_pose_updates();
     _last_query_snapshot["offset"] = get_offset_params();
+    _last_query_snapshot["command_flip"] = _policy.command_flip();
 }
 
 std::vector<MMTrajectoryPoint> MMQueryDriver::_to_trajectory_points(

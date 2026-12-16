@@ -40,6 +40,7 @@ enum class Reason {
     SteadyHoldTransitionalChallenger,
     ZeroIntentStart,
     RestClassBypass,
+    TakeCommitment,
 };
 
 struct DecisionInput {
@@ -58,6 +59,10 @@ struct DecisionInput {
     // Intent.
     bool moving_intent = false;
     bool intent_changed = false;
+    // Command-truth trigger basis: the command-level direction flip consumed
+    // by this query (presentation-side take selection only). A tier-only
+    // intent_changed (accel/decel ramp, pure tier change) leaves this false.
+    bool command_flip = false;
     // Hysteresis configuration and state.
     bool hysteresis_enabled = true;
     float current_cost = 0.0f;
@@ -72,6 +77,18 @@ struct DecisionInput {
     // remain the resting clip.
     bool rest_class_constraint = false;
     bool challenger_is_rest = false;
+    // Role-scoped take-commitment cadence (design D1/D2): an accepted
+    // command-flip-driven Steady->Steady transition arms a node-owned clock;
+    // while it is active a moving Steady->Steady class challenge that is itself
+    // command-flip-driven (live command_flip or latched deferred_command_flip)
+    // is held, and a command flip that lands during the hold is latched for the
+    // first query after expiry. A cost-driven challenger under stable intent
+    // and a tier-only intent change are never held. No settling sample exists:
+    // every query inside the window sees the window active.
+    bool commitment_active = false;
+    bool incumbent_steady = false;
+    bool challenger_steady = false;
+    bool deferred_command_flip = false;
 };
 
 struct DecisionResult {
@@ -80,6 +97,12 @@ struct DecisionResult {
     // Dwell progress to store back: incremented, cleared or left untouched
     // exactly as the original branches did.
     int dwell_count = 0;
+    // True when the accepted Transition must arm the commitment window.
+    bool arm_commitment = false;
+    // Latch to store back: set by a hold, persists across non-transition
+    // decisions while the intent is moving, cleared on consumption or any
+    // accepted transition.
+    bool deferred_command_flip = false;
 };
 
 // Pure function: same inputs, same result, no globals, no engine.
@@ -90,6 +113,14 @@ DecisionResult decide(const DecisionInput& p_input);
 // becomes non-zero; after it elapses the steady hold must promote to the looping
 // class, so the query excludes the transition takes (see MMQueryInput).
 constexpr float TRANSITION_CLIP_HANDOFF_SECONDS = 0.5f;
+
+// Role-scoped take-commitment cadence (design D1): after an accepted
+// sector-driven Steady->Steady class transition the node owns a clock of this
+// many seconds during which another sector-driven moving Steady->Steady class
+// challenge is held. 0.3 s is longer than the longest rapid-series phase
+// (220 ms) and shorter than the 0.5 s handoff window. Named mechanism constant,
+// not an inspector knob.
+constexpr float TAKE_COMMITMENT_SECONDS = 0.3f;
 
 struct SteadyIntentInput {
     bool moving_intent = false;

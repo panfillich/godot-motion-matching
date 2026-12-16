@@ -49,6 +49,10 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
         return default_result;
     }
     const double delta_time = p_playback_info[1];
+    // Take-commitment cadence clock (design D1/D2): every processed tick counts,
+    // so throttle skips and forced queries cannot stretch or shrink the window.
+    // The editor-hint and empty-library early returns above precede delta_time.
+    _take_commitment_time = _take_commitment_time > delta_time ? _take_commitment_time - delta_time : 0.0;
     // Owned-fork surface (intent-query patch): a bounded playback scale warps the
     // clip phase without touching the capsule. The tree pre-advances the input
     // time, so the unscaled phase is the input minus our last reported offset;
@@ -67,6 +71,13 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     const bool has_ended = !_current_animation_info.loop && _current_animation_info.time >= _current_animation_info.length;
 
     MMQueryInput* query_input = Object::cast_to<MMQueryInput>(get_parameter("motion_matching_input"));
+    // Per-tick command-flip accumulation (design D2): every processed tick
+    // folds its edge into the pending bit BEFORE the throttle early return, so
+    // throttle skips and forced queries can neither drop nor double-count a
+    // flip. The next deciding executed query consumes it.
+    if (query_input != nullptr) {
+        _pending_command_flip = _pending_command_flip || query_input->command_flip;
+    }
 
     // We run queries periodically, or when the animation is about to end
     const bool has_current_animation = !_last_query_output.animation_match.is_empty();
@@ -189,8 +200,16 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     decision_input.challenger_is_start = challenger_class_id == start_class_id;
     decision_input.moving_intent = _query_intent_velocity.length() > mm_intent::START_STOP_EPSILON;
     decision_input.intent_changed = intent_changed;
+    decision_input.command_flip = _pending_command_flip;
+    _pending_command_flip = false;
     decision_input.rest_class_constraint = query_input->rest_class_constraint;
     decision_input.challenger_is_rest = challenger_class_id == rest_class_id;
+    decision_input.commitment_active = _take_commitment_time > 0.0;
+    decision_input.incumbent_steady =
+        animation_library->is_steady_at_pose(_last_query_output.matched_pose_index);
+    decision_input.challenger_steady =
+        animation_library->is_steady_at_pose(query_output.matched_pose_index);
+    decision_input.deferred_command_flip = _deferred_command_flip;
     decision_input.hysteresis_enabled = class_change_hysteresis;
     decision_input.current_cost = _last_query_output.cost;
     decision_input.challenger_cost = query_output.cost;
@@ -200,6 +219,9 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
 
     const mm_selection::DecisionResult decision = mm_selection::decide(decision_input);
     _class_change_dwell_count = decision.dwell_count;
+    _deferred_command_flip = decision.deferred_command_flip;
+    _last_decision_reason = static_cast<int>(decision.reason);
+    _last_decision_armed = decision.arm_commitment;
 
     // Play selected animation
     if (decision.decision != mm_selection::Decision::Keep) {
@@ -228,6 +250,13 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
         }
         _last_query_output = query_output;
         _class_change_dwell_count = 0;
+        if (decision.arm_commitment) {
+            _take_commitment_time = mm_selection::TAKE_COMMITMENT_SECONDS;
+        }
+        // D3b (lifecycle transparency): every non-arming acceptance preserves
+        // the window's remaining time — the per-tick clock expires it after the
+        // last flip-driven arm (neither cleared nor restarted).
+        _deferred_command_flip = decision.deferred_command_flip;
         query_input->on_query_result(query_output);
     }
 
@@ -611,6 +640,13 @@ void MMAnimationNode::_bind_methods() {
     ADD_PROPERTY(PropertyInfo(Variant::INT, "last_query_total_usec"), "", "get_last_query_total_usec");
     ADD_PROPERTY(PropertyInfo(Variant::INT, "last_query_path"), "", "get_last_query_path");
     ADD_PROPERTY(PropertyInfo(Variant::INT, "last_query_candidate_count"), "", "get_last_query_candidate_count");
+    // Read-only selection-gate diagnostics (change
+    // pivot-command-flip-cadence-trigger): getter-only properties, updated on
+    // every deciding executed query.
+    ClassDB::bind_method(D_METHOD("get_last_decision_reason"), &MMAnimationNode::get_last_decision_reason);
+    ClassDB::bind_method(D_METHOD("get_last_decision_armed"), &MMAnimationNode::get_last_decision_armed);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "last_decision_reason"), "", "get_last_decision_reason");
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "last_decision_armed"), "", "get_last_decision_armed");
 }
 
 Dictionary MMAnimationNode::get_debug_blend_state() const {

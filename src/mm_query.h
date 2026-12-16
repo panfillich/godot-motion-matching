@@ -59,6 +59,11 @@ public:
     // (MMAnimationLibrary::REST_CLASS). The flag is rewritten on every
     // submission, so it cannot stick when the gate lifts.
     bool rest_class_constraint = false;
+    // Command-level flip signal (presentation-side take selection only): true
+    // on a physics tick whose commanded target direction crossed the frozen
+    // sector threshold. Accumulated by the node and consumed by one query; it
+    // never feeds gameplay or the capsule.
+    bool command_flip = false;
     std::function<void(const MMQueryOutput&)> on_query_result;
 
     bool is_valid() const {
