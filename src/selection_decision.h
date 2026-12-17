@@ -135,36 +135,30 @@ struct SteadyIntentInput {
 // must then ignore the one-shot transition takes.
 bool exclude_transition_clips(const SteadyIntentInput& p_input);
 
-// Zero-intent rest-class candidate filter (design D1). The library builds the
-// per-animation class mask once per constrained query, so the filter and the
+// Movement-class role (D8/TD-009 class/role table). Roles are authored data in
+// the library (serialized per animation); this enum is the shared vocabulary
+// between the bake tooling and the fork. The steady mask and the transitional
+// flags intentionally diverge on OneShot (D9): one-shots are transition takes,
+// not steady candidates.
+enum class ClassRole {
+    None = 0,   // unclassified / absent role
+    Rest,       // the zero-intent resting pose family
+    Transition, // entry/exit takes between rest and locomotion
+    OneShot,    // one-shot take families (all variants)
+    Steady,     // looping locomotion and unknown authored classes (admitted)
+};
+
+// Zero-intent rest-role candidate filter (design D1). The library builds the
+// per-animation role mask once per constrained query, so the filter and the
 // empty-set behavior are unit-tested with the decision instead of inside the
-// Godot library. The returned indices are the positions of the classes equal to
-// p_rest_class; candidate_count is zero when the library has no rest clip.
+// Godot library. The returned indices are the positions whose authored role is
+// Rest; candidate_count is zero when the library has no Rest-role clip.
 struct RestClassFilter {
     std::vector<int> admitted_indices;
     int candidate_count = 0;
 };
 
-RestClassFilter rest_class_filter(
-    const std::vector<std::string>& p_animation_classes,
-    const std::string& p_rest_class);
-
-// Movement-class role (D8/TD-009 class/role table). One engine-free predicate
-// is the single source of class classification. The steady mask and the
-// transitional flags intentionally diverge on OneShot (D9): one-shots are
-// transition takes, not steady candidates.
-enum class ClassRole {
-    None = 0,   // empty / null class
-    Rest,       // idle
-    Transition, // start / stop
-    OneShot,    // turn / pivot / spin / reface / gait (all variants)
-    Steady,     // every gait class and unknown classes (admitted)
-};
-
-// nullptr or "" -> None; "idle" -> Rest; "start"/"stop" -> Transition;
-// prefix families "turn","pivot","spin","reface","gait" -> OneShot;
-// everything else -> Steady.
-ClassRole class_role(const char* p_movement_class);
+RestClassFilter rest_class_filter(const std::vector<ClassRole>& p_roles);
 
 // True for None/Rest/Transition/OneShot: the steady-hold mask exclusion set
 // (only Steady poses are candidates during a steady hold).

@@ -464,18 +464,6 @@ TEST_CASE("the turn-in-place gate wraps across the yaw seam") {
     CHECK(policy.last().idle_bias);
 }
 
-TEST_CASE("a transitional movement class is a move handoff") {
-    using mm_driver::is_transitional_class;
-    CHECK(is_transitional_class(""));
-    CHECK(is_transitional_class("idle"));
-    CHECK(is_transitional_class("start"));
-    CHECK(is_transitional_class("stop"));
-    CHECK(is_transitional_class(nullptr));
-    CHECK_FALSE(is_transitional_class("walk"));
-    CHECK_FALSE(is_transitional_class("run"));
-    CHECK_FALSE(is_transitional_class("strafe_l"));
-}
-
 
 // Command-flip edge detection (change `pivot-command-flip-cadence-trigger`,
 // design D1/D3): per-tick edge on the body-frame commanded target direction,

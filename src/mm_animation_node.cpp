@@ -172,12 +172,11 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     // the dwell. It never falls back to the stop take.
     // Class comparisons use the library's load-time ids (TD-009), not per-query
     // `find("__") + substr`.
-    const int32_t rest_class_id = animation_library->animation_class_id(MMAnimationLibrary::REST_CLASS);
     const int32_t challenger_class_id =
         animation_library->animation_class_id_at_pose(query_output.matched_pose_index);
     if (query_input->rest_class_constraint &&
         (query_output.animation_match.is_empty() ||
-            challenger_class_id != rest_class_id)) {
+            !animation_library->is_rest_at_pose(query_output.matched_pose_index))) {
         // Second exit of the executed-query block: the total row must describe
         // this query too, or it would keep a stale value.
         _last_query_total_usec = static_cast<int64_t>(Time::get_singleton()->get_ticks_usec()) - total_start;
@@ -198,7 +197,6 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     // over POD inputs, so a unit test can pin it without an AnimationTree or a
     // mixer. The node keeps only the state it owns (the dwell counter) and the
     // animation side effects below.
-    const int32_t start_class_id = animation_library->animation_class_id("start");
     mm_selection::DecisionInput decision_input;
     decision_input.has_current_class = has_current_class;
     decision_input.is_same_class = is_same_class;
@@ -209,13 +207,13 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
         animation_library->is_transitional_at_pose(_last_query_output.matched_pose_index);
     decision_input.challenger_transitional =
         animation_library->is_transitional_at_pose(query_output.matched_pose_index);
-    decision_input.challenger_is_start = challenger_class_id == start_class_id;
+    decision_input.challenger_is_start = animation_library->is_start_at_pose(query_output.matched_pose_index);
     decision_input.moving_intent = _query_intent_velocity.length() > mm_intent::START_STOP_EPSILON;
     decision_input.intent_changed = intent_changed;
     decision_input.command_flip = _pending_command_flip;
     _pending_command_flip = false;
     decision_input.rest_class_constraint = query_input->rest_class_constraint;
-    decision_input.challenger_is_rest = challenger_class_id == rest_class_id;
+    decision_input.challenger_is_rest = animation_library->is_rest_at_pose(query_output.matched_pose_index);
     decision_input.commitment_active = _take_commitment_time > 0.0;
     decision_input.incumbent_steady =
         animation_library->is_steady_at_pose(_last_query_output.matched_pose_index);
@@ -258,7 +256,7 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
                         gap_count);
                 }
             }
-            _start_transition(animation_match, time_match, gap);
+            _start_transition(animation_match, time_match, gap, animation_library);
         }
         _last_query_output = query_output;
         _class_change_dwell_count = 0;
@@ -276,13 +274,16 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     return _update_current_animation(p_test_only);
 }
 
-// Idle and the start/stop transition takes are not a steady moving class: the
-// hysteresis only applies after a steady class is established, so the first
-// steady class can replace a transitional one immediately (design D3).
-bool MMAnimationNode::_is_transitional_class(const String& p_animation) {
-    const String movement_class = MMAnimationLibrary::animation_class(p_animation);
-    return mm_selection::is_transitional_role(
-        mm_selection::class_role(movement_class.utf8().get_data()));
+// Transitional takes are not a steady moving class: the hysteresis only applies
+// after a steady class is established, so the first steady class can replace a
+// transitional one immediately (design D3). The role comes from the library's
+// load-time cache, never from the clip name.
+bool MMAnimationNode::_is_transitional_class(
+    const Ref<MMAnimationLibrary>& p_library, const String& p_animation) const {
+    if (p_library.is_null()) {
+        return true;
+    }
+    return p_library->is_transitional_animation(p_animation);
 }
 
 Vector3 MMAnimationNode::_intent_local_velocity(const MMQueryInput* p_input) const {
@@ -305,7 +306,8 @@ bool MMAnimationNode::_intent_changed(const MMQueryInput* p_input) const {
     return _intent_delta(p_input).changed;
 }
 
-void MMAnimationNode::_start_transition(const StringName p_animation, float p_time, double p_gap) {
+void MMAnimationNode::_start_transition(
+    const StringName p_animation, float p_time, double p_gap, const Ref<MMAnimationLibrary>& p_library) {
     AnimationTree* animation_tree = Object::cast_to<AnimationTree>(ObjectDB::get_instance(get_processing_animation_tree_instance_id()));
     Ref<Animation> anim = animation_tree->get_animation(p_animation);
     ERR_FAIL_COND_MSG(anim.is_null(), vformat("Animation not found: %s", p_animation));
@@ -387,7 +389,7 @@ void MMAnimationNode::_start_transition(const StringName p_animation, float p_ti
         const double length = anim->get_length();
         const bool loops = anim->get_loop_mode() == Animation::LOOP_LINEAR;
         entry_time = mm_blend::consolidated_entry_time(
-            loops, length, carried_time, p_time, _is_transitional_class(p_animation));
+            loops, length, carried_time, p_time, _is_transitional_class(p_library, p_animation));
     }
 
     _current_animation_info.name = p_animation;

@@ -1,7 +1,6 @@
 #include "query_driver_policy.h"
 
 #include "intent_delta.h"
-#include "selection_decision.h"
 
 #include <godot_cpp/core/math.hpp>
 
@@ -139,11 +138,6 @@ bool is_pure_tier_change(Vector3 p_previous, Vector3 p_current, bool p_has_previ
 
 bool is_steady_phase_lock(bool p_intent_moving, bool p_handoff_bias, bool p_tier_change_bias) {
     return p_intent_moving && !p_handoff_bias && !p_tier_change_bias;
-}
-
-bool is_transitional_class(const char* p_movement_class) {
-    return mm_selection::is_transitional_role(
-        mm_selection::class_role(p_movement_class));
 }
 
 void OffsetState::reset() {

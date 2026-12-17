@@ -32,14 +32,17 @@ void MMAnimationLibrary::_ensure_animation_cache() const {
     _cache_roles.clear();
     _cache_steady_excluded.clear();
     _cache_transitional.clear();
+    _cache_start_flags.clear();
     _cache_looping.clear();
     _cache_class_id_by_name.clear();
+    _cache_animation_index_by_name.clear();
     _cache_names.reserve(count);
     _cache_classes.reserve(count);
     _cache_class_ids.reserve(count);
     _cache_roles.reserve(count);
     _cache_steady_excluded.reserve(count);
     _cache_transitional.reserve(count);
+    _cache_start_flags.reserve(count);
     _cache_looping.reserve(count);
     for (size_t index = 0; index < count; ++index) {
         const StringName animation_name = animation_list[static_cast<int64_t>(index)];
@@ -57,16 +60,20 @@ void MMAnimationLibrary::_ensure_animation_cache() const {
         _cache_names.push_back(animation_name);
         _cache_classes.push_back(class_text);
         _cache_class_ids.push_back(class_id);
+        _cache_animation_index_by_name.emplace(String(animation_name), static_cast<int32_t>(index));
         const Ref<Animation> animation = get_animation(animation_name);
         _cache_looping.push_back(
             animation.is_valid() && animation->get_loop_mode() != Animation::LOOP_NONE);
     }
-    // Baked class/role table (D8/TD-009): prefer the baked table only when its
-    // length and every entry's class agree with the current clip set; otherwise
-    // derive once through the same shared predicate (legacy/stale bake).
+    // Baked class/role/flag table (D8/TD-009, bake-clip-roles D3): consume the
+    // authored tables only when their lengths and every entry's class agree with
+    // the current clip set; otherwise fail loud and degrade every role to None
+    // (safe: None is transitional and excluded from steady candidates). The
+    // fork never derives roles from clip names.
     bool baked_table_valid =
         static_cast<size_t>(baked_classes.size()) == count &&
-        static_cast<size_t>(baked_roles.size()) == count;
+        static_cast<size_t>(baked_roles.size()) == count &&
+        static_cast<size_t>(baked_clip_flags.size()) == count;
     if (baked_table_valid) {
         for (size_t index = 0; index < count; ++index) {
             if (String(baked_classes[static_cast<int64_t>(index)]) !=
@@ -76,13 +83,22 @@ void MMAnimationLibrary::_ensure_animation_cache() const {
             }
         }
     }
+    if (!baked_table_valid) {
+        ERR_PRINT(vformat(
+            "MMAnimationLibrary: stale/missing role table in %s; roles default to None",
+            get_path()));
+    }
+    constexpr int32_t BAKED_CLIP_FLAG_START = 1;
     for (size_t index = 0; index < count; ++index) {
         const mm_selection::ClassRole role = baked_table_valid
             ? static_cast<mm_selection::ClassRole>(baked_roles[static_cast<int64_t>(index)])
-            : mm_selection::class_role(_cache_classes[index].c_str());
+            : mm_selection::ClassRole::None;
+        const bool is_start = baked_table_valid &&
+            (baked_clip_flags[static_cast<int64_t>(index)] & BAKED_CLIP_FLAG_START) != 0;
         _cache_roles.push_back(role);
         _cache_steady_excluded.push_back(mm_selection::steady_hold_excluded(role));
         _cache_transitional.push_back(mm_selection::is_transitional_role(role));
+        _cache_start_flags.push_back(is_start);
     }
 }
 
@@ -105,11 +121,14 @@ int32_t MMAnimationLibrary::animation_class_id_at_pose(int32_t p_pose_index) con
 }
 
 bool MMAnimationLibrary::is_transitional_animation(const String& p_animation) const {
-    // One shared role predicate; kept name-based for callers that only have the
-    // matched name. The per-pose variant uses the load-time cache.
-    const String movement_class = animation_class(p_animation);
-    return mm_selection::is_transitional_role(
-        mm_selection::class_role(movement_class.utf8().get_data()));
+    // The query result carries the library prefix; resolve the clip name through
+    // the load-time cache instead of deriving a role from the name.
+    _ensure_animation_cache();
+    const auto found = _cache_animation_index_by_name.find(p_animation.get_file());
+    if (found == _cache_animation_index_by_name.end()) {
+        return true;
+    }
+    return _cache_transitional[static_cast<size_t>(found->second)];
 }
 
 bool MMAnimationLibrary::is_transitional_at_pose(int32_t p_pose_index) const {
@@ -136,6 +155,30 @@ bool MMAnimationLibrary::is_steady_at_pose(int32_t p_pose_index) const {
     return _cache_roles[static_cast<size_t>(animation_index)] == mm_selection::ClassRole::Steady;
 }
 
+bool MMAnimationLibrary::is_rest_at_pose(int32_t p_pose_index) const {
+    _ensure_animation_cache();
+    if (p_pose_index < 0 || p_pose_index >= db_anim_index.size()) {
+        return false;
+    }
+    const int32_t animation_index = db_anim_index[p_pose_index];
+    if (animation_index < 0 || static_cast<size_t>(animation_index) >= _cache_roles.size()) {
+        return false;
+    }
+    return _cache_roles[static_cast<size_t>(animation_index)] == mm_selection::ClassRole::Rest;
+}
+
+bool MMAnimationLibrary::is_start_at_pose(int32_t p_pose_index) const {
+    _ensure_animation_cache();
+    if (p_pose_index < 0 || p_pose_index >= db_anim_index.size()) {
+        return false;
+    }
+    const int32_t animation_index = db_anim_index[p_pose_index];
+    if (animation_index < 0 || static_cast<size_t>(animation_index) >= _cache_start_flags.size()) {
+        return false;
+    }
+    return _cache_start_flags[static_cast<size_t>(animation_index)];
+}
+
 const std::vector<std::string>& MMAnimationLibrary::animation_classes() const {
     _ensure_animation_cache();
     return _cache_classes;
@@ -154,7 +197,6 @@ void MMAnimationLibrary::bake_data(const MMCharacter* p_character, const Animati
     db_time_index.clear();
     db_pose_offset.clear();
     baked_classes.clear();
-    baked_roles.clear();
 
     int32_t dim_count = 0;
     for (auto i = 0; i < features.size(); ++i) {
@@ -176,9 +218,7 @@ void MMAnimationLibrary::bake_data(const MMCharacter* p_character, const Animati
         Ref<Animation> animation = get_animation(anim_name);
         db_pose_offset.push_back(current_pose_offset);
         const String movement_class = animation_class(String(anim_name));
-        const std::string class_text(movement_class.utf8().get_data());
         baked_classes.push_back(movement_class);
-        baked_roles.push_back(static_cast<int32_t>(mm_selection::class_role(class_text.c_str())));
 
         // Initialize features
         for (int64_t feature_index = 0; feature_index < features.size(); feature_index++) {
@@ -217,6 +257,22 @@ void MMAnimationLibrary::bake_data(const MMCharacter* p_character, const Animati
             db_time_index.push_back(time);
             pose_count++;
         }
+    }
+
+    // Authored role/flag tables (bake-clip-roles D1): the tooling authors them
+    // before baking; bake preserves and validates them instead of deriving roles
+    // from clip names. A missing/misaligned table refuses the bake loudly.
+    const int64_t animation_count = animation_list.size();
+    if (static_cast<int64_t>(baked_roles.size()) != animation_count ||
+        static_cast<int64_t>(baked_clip_flags.size()) != animation_count) {
+        ERR_PRINT(vformat(
+            "MMAnimationLibrary: authored role/flag table missing or misaligned in %s "
+            "(baked_roles=%d, baked_clip_flags=%d, animations=%d)",
+            get_path(),
+            baked_roles.size(),
+            baked_clip_flags.size(),
+            animation_count));
+        ERR_FAIL();
     }
 
     // Compute mean and standard deviation
@@ -278,22 +334,20 @@ MMQueryOutput MMAnimationLibrary::query(const MMQueryInput& p_query_input) {
     // class mask is the deterministic surface. The KD tree cannot skip poses,
     // so a constrained query scans the database linearly (a few dozen clips).
     if (p_query_input.rest_class_constraint) {
-        const std::vector<std::string>& classes = animation_classes();
         const mm_selection::RestClassFilter filter =
-            mm_selection::rest_class_filter(classes, REST_CLASS);
+            mm_selection::rest_class_filter(_cache_roles);
         if (filter.candidate_count == 0) {
             // Fail loud and return an empty match: the node keeps the incumbent
             // and never falls back to the KD tree or to the stop take.
             ERR_PRINT(vformat(
-                "MMAnimationLibrary: rest class constraint active but no '%s' class clip is present in '%s'",
-                REST_CLASS,
+                "MMAnimationLibrary: rest class constraint active but no Rest-role clip is present in '%s'",
                 get_path()));
             result.search_path = mm_query_diag::NAIVE_REST_MASK;
             result.candidates_considered = 0;
             return result;
         }
         // Reused mask: assign() keeps the capacity after the first query.
-        _candidate_mask_scratch.assign(classes.size(), false);
+        _candidate_mask_scratch.assign(_cache_roles.size(), false);
         for (const int index : filter.admitted_indices) {
             _candidate_mask_scratch[static_cast<size_t>(index)] = true;
         }
@@ -612,6 +666,7 @@ void MMAnimationLibrary::_bind_methods() {
     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::INT, schema_hash, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::PACKED_STRING_ARRAY, baked_classes, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::PACKED_INT32_ARRAY, baked_roles, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
+    BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::PACKED_INT32_ARRAY, baked_clip_flags, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
     BINDER_PROPERTY_PARAMS(MMAnimationLibrary, Variant::PACKED_INT32_ARRAY, node_indices, PROPERTY_HINT_NONE, "", DEBUG_PROPERTY_STORAGE_FLAG);
     ClassDB::bind_method(D_METHOD("bake_data", "character", "mixer", "skeleton"), &MMAnimationLibrary::bake_data);
     ClassDB::bind_method(D_METHOD("needs_baking"), &MMAnimationLibrary::needs_baking);

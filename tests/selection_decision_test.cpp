@@ -287,10 +287,13 @@ DecisionInput rest_constrained_input() {
 
 } // namespace
 
-TEST_CASE("the rest filter admits only the rest class") {
-    const RestClassFilter filter = rest_class_filter(
-        {"walk", "idle", "stop", "idle"},
-        "idle");
+TEST_CASE("the rest filter admits only Rest roles") {
+    const RestClassFilter filter = rest_class_filter({
+        ClassRole::Steady,
+        ClassRole::Rest,
+        ClassRole::Transition,
+        ClassRole::Rest,
+    });
 
     CHECK(filter.candidate_count == 2);
     CHECK(filter.admitted_indices.size() == 2);
@@ -300,15 +303,18 @@ TEST_CASE("the rest filter admits only the rest class") {
     }
 }
 
-TEST_CASE("the rest filter reports an empty set when the library has no rest clip") {
-    const RestClassFilter filter = rest_class_filter(
-        {"walk", "stop"},
-        "idle");
+TEST_CASE("the rest filter reports an empty set when the library has no Rest role") {
+    const RestClassFilter filter = rest_class_filter({
+        ClassRole::Steady,
+        ClassRole::Transition,
+        ClassRole::OneShot,
+        ClassRole::None,
+    });
 
     CHECK(filter.candidate_count == 0);
     CHECK(filter.admitted_indices.empty());
 
-    const RestClassFilter empty = rest_class_filter({}, "idle");
+    const RestClassFilter empty = rest_class_filter({});
     CHECK(empty.candidate_count == 0);
 }
 
@@ -406,34 +412,7 @@ TEST_CASE("a stopped intent keeps the stop take selectable") {
     CHECK_FALSE(exclude_transition_clips(input));
 }
 
-// --- Class/role predicate and steady-hold mask (D8/TD-009, D9) -------------
-
-TEST_CASE("class_role classifies the exact rest and transition names") {
-    CHECK(class_role(nullptr) == ClassRole::None);
-    CHECK(class_role("") == ClassRole::None);
-    CHECK(class_role("idle") == ClassRole::Rest);
-    CHECK(class_role("start") == ClassRole::Transition);
-    CHECK(class_role("stop") == ClassRole::Transition);
-}
-
-TEST_CASE("class_role classifies one-shot family prefixes and every variant") {
-    for (const char* name : {
-             "turn", "turn_l", "turn_r", "pivot", "pivot_l_180",
-             "spin", "spin_l", "reface", "reface_l", "gait",
-             "gait_walk_run"}) {
-        CAPTURE(name);
-        CHECK(class_role(name) == ClassRole::OneShot);
-    }
-}
-
-TEST_CASE("class_role defaults gait and unknown classes to steady") {
-    for (const char* name : {
-             "walk", "run", "sprint", "strafe_l", "run_backpedal",
-             "unknown_future_class"}) {
-        CAPTURE(name);
-        CHECK(class_role(name) == ClassRole::Steady);
-    }
-}
+// --- Role predicates and steady-hold mask (D8/TD-009, D9) ------------------
 
 TEST_CASE("steady_hold_excluded excludes every role except Steady") {
     CHECK(steady_hold_excluded(ClassRole::None));

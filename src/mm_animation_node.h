@@ -73,8 +73,8 @@ protected:
 private:
     static Dictionary _output_to_dict(const MMQueryOutput& output);
     bool _should_force_query(const MMQueryInput* p_input, double p_delta_time) const;
-    // Idle/start/stop: a transitional take the hysteresis does not lock.
-    static bool _is_transitional_class(const String& p_animation);
+    // Transitional role read through the library's load-time role cache.
+    bool _is_transitional_class(const Ref<MMAnimationLibrary>& p_library, const String& p_animation) const;
     // Steady intent velocity in the character/aim-local frame (trajectory tail).
     Vector3 _intent_local_velocity(const MMQueryInput* p_input) const;
     // True when the intent sector/tier started, stopped or changed between queries.
@@ -99,7 +99,7 @@ private:
     std::deque<AnimationInfo> _prev_animation_queue;
     AnimationInfo _current_animation_info;
 
-    void _start_transition(const StringName p_animation, float p_time, double p_gap = -1.0);
+    void _start_transition(const StringName p_animation, float p_time, double p_gap, const Ref<MMAnimationLibrary>& p_library);
     // Wraps looping clips; clamps the others to their length.
     static void _wrap_time(AnimationInfo& p_info);
     // Distance between two times of a clip, the short way round for looping clips.

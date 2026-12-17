@@ -3,7 +3,6 @@
 #include "mm_animation_node.h"
 
 #include "common.h"
-#include "selection_decision.h"
 
 #include <godot_cpp/classes/animation_node_blend_tree.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -193,6 +192,7 @@ PackedStringArray MMQueryDriver::configuration_issues(
 void MMQueryDriver::_resolve_configuration() {
     _configured = false;
     _motion_node = nullptr;
+    _library.unref();
     _pose_feature.unref();
     if (Engine::get_singleton()->is_editor_hint()) {
         return;
@@ -221,6 +221,7 @@ void MMQueryDriver::_resolve_configuration() {
 
     _motion_node = _find_named_node(animation_tree->get_tree_root().ptr(), blend_node_name);
     const Ref<MMAnimationLibrary> library = animation_tree->get_animation_library(library_name);
+    _library = library;
     _pose_feature = library->find_pose_feature();
 
     // The baseline weight is the one baked on disk, never the live shared
@@ -483,13 +484,10 @@ void MMQueryDriver::_on_query_result(const MMQueryOutput& p_output) {
 }
 
 bool MMQueryDriver::_is_transitional_clip(const String& p_clip) const {
-    const int separator = p_clip.find("__");
-    if (separator < 0) {
+    if (_library.is_null()) {
         return true;
     }
-    const String movement_class = p_clip.substr(separator + 2);
-    return mm_selection::is_transitional_role(
-        mm_selection::class_role(movement_class.utf8().get_data()));
+    return _library->is_transitional_animation(p_clip);
 }
 
 void MMQueryDriver::_update_offset(const mm_driver::QueryResult& p_result, double p_delta) {

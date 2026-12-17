@@ -129,6 +129,7 @@ private:
     mm_driver::OffsetParams _offset_params;
     AnimationTree* _animation_tree = nullptr;
     AnimationNode* _motion_node = nullptr;
+    Ref<MMAnimationLibrary> _library;
     Ref<MMFeature> _pose_feature;
     SkeletonState _proxy_pose;
     List<StringName> _mm_input_params;

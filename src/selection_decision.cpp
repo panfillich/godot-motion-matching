@@ -1,7 +1,5 @@
 #include "selection_decision.h"
 
-#include <cstring>
-
 namespace mm_selection {
 
 DecisionResult decide(const DecisionInput& p_input) {
@@ -160,38 +158,15 @@ bool exclude_transition_clips(const SteadyIntentInput& p_input) {
         p_input.steady_intent_seconds >= p_input.handoff_seconds;
 }
 
-RestClassFilter rest_class_filter(
-    const std::vector<std::string>& p_animation_classes,
-    const std::string& p_rest_class) {
+RestClassFilter rest_class_filter(const std::vector<ClassRole>& p_roles) {
     RestClassFilter result;
-    for (size_t index = 0; index < p_animation_classes.size(); ++index) {
-        if (p_animation_classes[index] == p_rest_class) {
+    for (size_t index = 0; index < p_roles.size(); ++index) {
+        if (p_roles[index] == ClassRole::Rest) {
             result.admitted_indices.push_back(static_cast<int>(index));
             result.candidate_count++;
         }
     }
     return result;
-}
-
-ClassRole class_role(const char* p_movement_class) {
-    if (p_movement_class == nullptr || p_movement_class[0] == '\0') {
-        return ClassRole::None;
-    }
-    if (std::strcmp(p_movement_class, "idle") == 0) {
-        return ClassRole::Rest;
-    }
-    if (std::strcmp(p_movement_class, "start") == 0 ||
-        std::strcmp(p_movement_class, "stop") == 0) {
-        return ClassRole::Transition;
-    }
-    static const char* const kOneShotPrefixes[] = {
-        "turn", "pivot", "spin", "reface", "gait"};
-    for (const char* prefix : kOneShotPrefixes) {
-        if (std::strncmp(p_movement_class, prefix, std::strlen(prefix)) == 0) {
-            return ClassRole::OneShot;
-        }
-    }
-    return ClassRole::Steady;
 }
 
 bool steady_hold_excluded(ClassRole p_role) {

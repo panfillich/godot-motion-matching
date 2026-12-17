@@ -126,10 +126,6 @@ bool is_pure_tier_change(Vector3 p_previous, Vector3 p_current, bool p_has_previ
 // True while a steady moving class owns the pose (no handoff, no tier window).
 bool is_steady_phase_lock(bool p_intent_moving, bool p_handoff_bias, bool p_tier_change_bias);
 
-// A same-class match must be treated as a move handoff until a steady class
-// (`idle`, `start`, `stop` or no class at all) is left behind.
-bool is_transitional_class(const char* p_movement_class);
-
 // Presentation-only visual-root offset (design D8). Bounded by the shipped
 // translation radius and yaw limit, integrated from the read-only root-motion
 // capture, spring-backed and released on stop/idle. R = 0 ships, and the

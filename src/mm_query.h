@@ -55,9 +55,9 @@ public:
     // non-looping clips from the search.
     bool exclude_transition_clips = false;
     // Zero-intent rest constraint (design D1): while the provider's idle gate is
-    // active the query restricts the candidate set to the class that owns rest
-    // (MMAnimationLibrary::REST_CLASS). The flag is rewritten on every
-    // submission, so it cannot stick when the gate lifts.
+    // active the query restricts the candidate set to the authored Rest-role
+    // clips. The flag is rewritten on every submission, so it cannot stick when
+    // the gate lifts.
     bool rest_class_constraint = false;
     // Command-level flip signal (presentation-side take selection only): true
     // on a physics tick whose commanded target direction crossed the frozen

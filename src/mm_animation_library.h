@@ -55,12 +55,12 @@ public:
     bool is_transitional_animation(const String& p_animation) const;
     bool is_transitional_at_pose(int32_t p_pose_index) const;
     bool is_steady_at_pose(int32_t p_pose_index) const;
+    // Authored role/flag reads at a database pose; false for an out-of-range
+    // index (including -1, the empty match).
+    bool is_rest_at_pose(int32_t p_pose_index) const;
+    bool is_start_at_pose(int32_t p_pose_index) const;
     const std::vector<std::string>& animation_classes() const;
     const std::vector<bool>& animation_looping() const;
-
-    // Zero-intent rest class (design D1): the class that owns the resting pose.
-    // A fixed constant, not an export or inspector knob.
-    static constexpr const char* REST_CLASS = "idle";
 
     int64_t compute_features_hash() const;
 
@@ -85,6 +85,9 @@ public:
     // per animation, aligned with the animation list order.
     GETSET(PackedStringArray, baked_classes)
     GETSET(PackedInt32Array, baked_roles)
+    // Authored per-clip flags aligned with the animation list order; bit 0 is
+    // the Start take flag consumed by the decision gate.
+    GETSET(PackedInt32Array, baked_clip_flags)
 
     // KD Tree data
     GETSET(PackedInt32Array, node_indices);
@@ -114,8 +117,10 @@ private:
     mutable std::vector<mm_selection::ClassRole> _cache_roles;
     mutable std::vector<bool> _cache_steady_excluded;
     mutable std::vector<bool> _cache_transitional;
+    mutable std::vector<bool> _cache_start_flags;
     mutable std::vector<bool> _cache_looping;
     mutable std::map<String, int32_t> _cache_class_id_by_name;
+    mutable std::map<String, int32_t> _cache_animation_index_by_name;
     // Scratch buffers reused by `query()` (never serialized).
     mutable PackedFloat32Array _query_scratch;
     mutable std::vector<bool> _candidate_mask_scratch;
