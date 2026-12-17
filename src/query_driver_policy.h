@@ -60,6 +60,24 @@ struct TrajectoryPoint {
     bool on_floor = true;
 };
 
+// Runtime-tunable policy numbers (change `externalize-query-policy`, design D2).
+// Every field defaults to its published named constant above; the types match
+// the constants exactly (doubles stay double: the arithmetic/ULP parity in the
+// file header is part of the contract). Structural constants (query shape,
+// history capacity, accumulator epsilon, INTENT_* thresholds) are NOT here.
+struct PolicyParams {
+    double query_rate_hz = QUERY_RATE_HZ;
+    std::array<double, PAST_POINT_COUNT> past_point_ages = {
+        PAST_POINT_AGES[0],
+        PAST_POINT_AGES[1],
+        PAST_POINT_AGES[2],
+    };
+    double idle_bias_rest_speed = IDLE_BIAS_REST_SPEED;
+    double turn_in_place_aim_rate_deg = TURN_IN_PLACE_AIM_RATE_DEG;
+    double acceleration = ACCELERATION;
+    double deceleration = DECELERATION;
+};
+
 struct CapsuleState {
     Vector3 position;
     Vector3 velocity;
@@ -102,7 +120,7 @@ struct QueryResult {
 // The capsule-derived future trajectory: index 0 is the capsule's current point
 // (the feature ignores it but expects it), then HORIZON_POINTS steps whose
 // velocity moves toward the flattened target at the controller's accel/decel.
-std::vector<TrajectoryPoint> build_future(const CapsuleState& p_state);
+std::vector<TrajectoryPoint> build_future(const CapsuleState& p_state, const PolicyParams& p_params);
 
 // The capsule-derived past: PAST_POINT_COUNT points, nearest first, at the
 // recorded sample at or before `p_clock - age`; before any history exists the
@@ -111,7 +129,8 @@ std::vector<TrajectoryPoint> build_past(
     const HistorySample* p_ring,
     int p_capacity,
     double p_clock,
-    const CapsuleState& p_state);
+    const CapsuleState& p_state,
+    const PolicyParams& p_params);
 
 // Newest recorded sample at or before `p_target_time`, or -1.
 int sample_at_or_before(const HistorySample* p_ring, int p_capacity, double p_target_time);
@@ -168,8 +187,13 @@ public:
 
     void reset();
 
+    // Stores the runtime policy numbers once (called by the driver at ready,
+    // never per frame). Default-constructed policy == constants.
+    void configure(const PolicyParams& p_params) { _params = p_params; }
+    const PolicyParams& params() const { return _params; }
+
     // One physics tick. Records the history sample every call and returns
-    // `fired` = true when the 30 Hz accumulator ran a query.
+    // `fired` = true when the configured-rate accumulator ran a query.
     const QueryResult& submit(const CapsuleState& p_state, double p_delta);
 
     const QueryResult& last() const { return _last; }
@@ -185,6 +209,7 @@ public:
 private:
     void _update_turn_in_place(const CapsuleState& p_state);
 
+    mm_driver::PolicyParams _params;
     std::array<HistorySample, HISTORY_CAPACITY> _ring;
     int _write = 0;
     double _clock = 0.0;

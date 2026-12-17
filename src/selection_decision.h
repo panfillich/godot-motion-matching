@@ -118,8 +118,13 @@ constexpr float TRANSITION_CLIP_HANDOFF_SECONDS = 0.5f;
 // sector-driven Steady->Steady class transition the node owns a clock of this
 // many seconds during which another sector-driven moving Steady->Steady class
 // challenge is held. 0.3 s is longer than the longest rapid-series phase
-// (220 ms) and shorter than the 0.5 s handoff window. Named mechanism constant,
-// not an inspector knob.
+// (220 ms) and shorter than the 0.5 s handoff window. Superseded as a compiled
+// binding by roadmap phase 3 / TD_0015 (change `externalize-query-policy`): the
+// constant stays as the published default of the `MMAnimationNode`
+// `take_commitment_seconds` property, the ordering invariant
+// `take_commitment_seconds < transition_handoff_seconds` is validated on the
+// node setters, and the project authors both windows in
+// `scripts/tools/query_policy.gd`.
 constexpr float TAKE_COMMITMENT_SECONDS = 0.3f;
 
 struct SteadyIntentInput {

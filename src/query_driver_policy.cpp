@@ -41,11 +41,11 @@ double _wrap_angle(double p_value) {
 
 } // namespace
 
-std::vector<TrajectoryPoint> build_future(const CapsuleState& p_state) {
+std::vector<TrajectoryPoint> build_future(const CapsuleState& p_state, const PolicyParams& p_params) {
     Vector3 velocity = _flat(p_state.velocity);
     const Vector3 target = _flat(p_state.target_velocity);
     // The provider picks the profile by whether the intent is moving at all.
-    const double acceleration = target.length_squared() > 0.0 ? ACCELERATION : DECELERATION;
+    const double acceleration = target.length_squared() > 0.0 ? p_params.acceleration : p_params.deceleration;
     const float step_delta = static_cast<float>(acceleration * static_cast<double>(HORIZON_DELTA_TIME));
     Vector3 position = p_state.position;
 
@@ -90,11 +90,13 @@ std::vector<TrajectoryPoint> build_past(
     const HistorySample* p_ring,
     int p_capacity,
     double p_clock,
-    const CapsuleState& p_state) {
+    const CapsuleState& p_state,
+    const PolicyParams& p_params) {
     std::vector<TrajectoryPoint> past;
     past.reserve(static_cast<size_t>(PAST_POINT_COUNT));
     for (int age_index = 0; age_index < PAST_POINT_COUNT; ++age_index) {
-        const int index = sample_at_or_before(p_ring, p_capacity, p_clock - PAST_POINT_AGES[age_index]);
+        const int index =
+            sample_at_or_before(p_ring, p_capacity, p_clock - p_params.past_point_ages[age_index]);
         TrajectoryPoint point;
         if (index < 0) {
             point.position = p_state.position;
@@ -211,11 +213,11 @@ void QueryPolicy::reset() {
 
 void QueryPolicy::_update_turn_in_place(const CapsuleState& p_state) {
     const double delta_aim = _wrap_angle(p_state.aim_yaw - _last_aim_yaw);
-    const double step = 1.0 / QUERY_RATE_HZ;
+    const double step = 1.0 / _params.query_rate_hz;
     _aim_rate_deg = godot::Math::rad_to_deg(std::abs(delta_aim)) / step;
     _last_aim_yaw = p_state.aim_yaw;
     _turn_in_place =
-        p_state.rotation_mode == ROTATION_AIM_LOCK && _aim_rate_deg >= TURN_IN_PLACE_AIM_RATE_DEG;
+        p_state.rotation_mode == ROTATION_AIM_LOCK && _aim_rate_deg >= _params.turn_in_place_aim_rate_deg;
 }
 
 const QueryResult& QueryPolicy::submit(const CapsuleState& p_state, double p_delta) {
@@ -249,7 +251,7 @@ const QueryResult& QueryPolicy::submit(const CapsuleState& p_state, double p_del
     _prev_command_local = command_local;
     _has_prev_command_local = true;
 
-    const double step = 1.0 / QUERY_RATE_HZ;
+    const double step = 1.0 / _params.query_rate_hz;
     _accumulator += p_delta;
     if (_accumulator + ACCUMULATOR_EPSILON < step) {
         _last.fired = false;
@@ -257,12 +259,12 @@ const QueryResult& QueryPolicy::submit(const CapsuleState& p_state, double p_del
     }
     _accumulator = std::fmod(_accumulator, step);
 
-    const std::vector<TrajectoryPoint> future = build_future(p_state);
-    const std::vector<TrajectoryPoint> past = build_past(_ring.data(), HISTORY_CAPACITY, _clock, p_state);
+    const std::vector<TrajectoryPoint> future = build_future(p_state, _params);
+    const std::vector<TrajectoryPoint> past = build_past(_ring.data(), HISTORY_CAPACITY, _clock, p_state, _params);
     const double horizontal_speed = _flat(p_state.velocity).length();
     _update_turn_in_place(p_state);
     const bool idle_bias =
-        p_state.intent_zero && horizontal_speed < IDLE_BIAS_REST_SPEED && !_turn_in_place;
+        p_state.intent_zero && horizontal_speed < _params.idle_bias_rest_speed && !_turn_in_place;
     const bool intent_moving = !p_state.intent_zero;
 
     _query_count += 1;

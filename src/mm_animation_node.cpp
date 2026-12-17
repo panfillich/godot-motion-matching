@@ -14,6 +14,8 @@
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/time.hpp>
 
+#include <cmath>
+
 // Only play the matched animation if the matched time position
 // is QUERY_TIME_ERROR away from the current time
 constexpr float QUERY_TIME_ERROR = 0.05;
@@ -149,7 +151,7 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     mm_selection::SteadyIntentInput steady_input;
     steady_input.moving_intent = is_moving;
     steady_input.steady_intent_seconds = static_cast<float>(_steady_intent_time);
-    steady_input.handoff_seconds = mm_selection::TRANSITION_CLIP_HANDOFF_SECONDS;
+    steady_input.handoff_seconds = transition_handoff_seconds;
     query_input->exclude_transition_clips = mm_selection::exclude_transition_clips(steady_input);
 
     // Run query
@@ -261,7 +263,7 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
         _last_query_output = query_output;
         _class_change_dwell_count = 0;
         if (decision.arm_commitment) {
-            _take_commitment_time = mm_selection::TAKE_COMMITMENT_SECONDS;
+            _take_commitment_time = take_commitment_seconds;
         }
         // D3b (lifecycle transparency): every non-arming acceptance preserves
         // the window's remaining time — the per-tick clock expires it after the
@@ -599,6 +601,28 @@ bool MMAnimationNode::_has_filter() const {
     return true;
 }
 
+void MMAnimationNode::set_transition_handoff_seconds(float p_value) {
+    if (!std::isfinite(p_value) || p_value < 0.f || take_commitment_seconds >= p_value) {
+        ERR_PRINT(vformat(
+            "MMAnimationNode: 'transition_handoff_seconds' rejected (%s); keeping %s",
+            p_value,
+            transition_handoff_seconds));
+        return;
+    }
+    transition_handoff_seconds = p_value;
+}
+
+void MMAnimationNode::set_take_commitment_seconds(float p_value) {
+    if (!std::isfinite(p_value) || p_value < 0.f || p_value >= transition_handoff_seconds) {
+        ERR_PRINT(vformat(
+            "MMAnimationNode: 'take_commitment_seconds' rejected (%s); keeping %s",
+            p_value,
+            take_commitment_seconds));
+        return;
+    }
+    take_commitment_seconds = p_value;
+}
+
 void MMAnimationNode::_validate_property(PropertyInfo& p_property) const {
     if (p_property.name == StringName("transition_halflife")) {
         if (!blending_enabled) {
@@ -652,6 +676,8 @@ void MMAnimationNode::_bind_methods() {
     BINDER_PROPERTY_PARAMS(MMAnimationNode, Variant::BOOL, class_change_hysteresis);
     BINDER_PROPERTY_PARAMS(MMAnimationNode, Variant::FLOAT, class_change_cost_margin);
     BINDER_PROPERTY_PARAMS(MMAnimationNode, Variant::INT, class_change_dwell);
+    BINDER_PROPERTY_PARAMS(MMAnimationNode, Variant::FLOAT, transition_handoff_seconds);
+    BINDER_PROPERTY_PARAMS(MMAnimationNode, Variant::FLOAT, take_commitment_seconds);
     ClassDB::bind_method(D_METHOD("get_current_animation_name"), &MMAnimationNode::get_current_animation_name);
     ClassDB::bind_method(D_METHOD("get_current_animation_time"), &MMAnimationNode::get_current_animation_time);
     ClassDB::bind_method(D_METHOD("get_debug_blend_state"), &MMAnimationNode::get_debug_blend_state);

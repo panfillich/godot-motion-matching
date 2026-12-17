@@ -613,3 +613,125 @@ TEST_CASE("the offset clamps to R, releases on idle/stop and snaps on teleport")
     CHECK(offset.translation() == Vector3());
     CHECK(offset.yaw() == 0.0);
 }
+
+// Runtime policy parameters (change `externalize-query-policy`, design D2/D6):
+// the defaults equal the published constants, and each parameter is consumed as
+// data - flipping one changes the observable result.
+
+TEST_CASE("PolicyParams defaults equal the published constants") {
+    const mm_driver::PolicyParams params;
+    CHECK(params.query_rate_hz == mm_driver::QUERY_RATE_HZ);
+    REQUIRE(static_cast<int>(params.past_point_ages.size()) == mm_driver::PAST_POINT_COUNT);
+    for (int index = 0; index < mm_driver::PAST_POINT_COUNT; ++index) {
+        CHECK(params.past_point_ages[static_cast<size_t>(index)] == mm_driver::PAST_POINT_AGES[index]);
+    }
+    CHECK(params.idle_bias_rest_speed == mm_driver::IDLE_BIAS_REST_SPEED);
+    CHECK(params.turn_in_place_aim_rate_deg == mm_driver::TURN_IN_PLACE_AIM_RATE_DEG);
+    CHECK(params.acceleration == mm_driver::ACCELERATION);
+    CHECK(params.deceleration == mm_driver::DECELERATION);
+}
+
+TEST_CASE("half the configured query rate fires half the queries over the same tick script") {
+    auto fired_queries = [](const mm_driver::PolicyParams& p_params, int p_ticks) {
+        mm_driver::QueryPolicy policy;
+        policy.configure(p_params);
+        mm_driver::CapsuleState state;
+        const double delta = 1.0 / 60.0;
+        for (int tick = 0; tick < p_ticks; ++tick) {
+            policy.submit(state, delta);
+        }
+        return policy.query_count();
+    };
+    const int default_fired = fired_queries(mm_driver::PolicyParams(), 120);
+    CHECK(default_fired == 60);
+    mm_driver::PolicyParams half_rate;
+    half_rate.query_rate_hz = mm_driver::QUERY_RATE_HZ * 0.5;
+    CHECK(fired_queries(half_rate, 120) == 30);
+}
+
+TEST_CASE("a shifted past age selects a different ring sample") {
+    mm_driver::HistorySample ring[8];
+    for (int index = 0; index < 5; ++index) {
+        ring[index].time = static_cast<float>(index);
+        ring[index].position = Vector3(static_cast<float>(index), 0.f, 0.f);
+    }
+    mm_driver::CapsuleState state;
+    mm_driver::PolicyParams shifted;
+    shifted.past_point_ages = {1.5, 2.5, 3.5};
+    const std::vector<mm_driver::TrajectoryPoint> defaults =
+        mm_driver::build_past(ring, 8, 4.5, state, mm_driver::PolicyParams());
+    const std::vector<mm_driver::TrajectoryPoint> changed =
+        mm_driver::build_past(ring, 8, 4.5, state, shifted);
+    REQUIRE(defaults.size() == 3);
+    REQUIRE(changed.size() == 3);
+    // clock - 0.2 / 0.4 / 0.6 land at 4.3 / 4.1 / 3.9 -> sample times 4 / 4 / 3.
+    CHECK(defaults[0].position.x == doctest::Approx(4.f));
+    CHECK(defaults[1].position.x == doctest::Approx(4.f));
+    CHECK(defaults[2].position.x == doctest::Approx(3.f));
+    // clock - 1.5 / 2.5 / 3.5 fall at sample times 3 / 2 / 1.
+    CHECK(changed[0].position.x == doctest::Approx(3.f));
+    CHECK(changed[1].position.x == doctest::Approx(2.f));
+    CHECK(changed[2].position.x == doctest::Approx(1.f));
+}
+
+TEST_CASE("configured acceleration and deceleration change the trajectory tail") {
+    mm_driver::CapsuleState moving;
+    moving.velocity = Vector3();
+    moving.target_velocity = Vector3(10.f, 0.f, 0.f);
+    const std::vector<mm_driver::TrajectoryPoint> default_future =
+        mm_driver::build_future(moving, mm_driver::PolicyParams());
+    mm_driver::PolicyParams faster;
+    faster.acceleration = mm_driver::ACCELERATION * 2.0;
+    const std::vector<mm_driver::TrajectoryPoint> faster_future =
+        mm_driver::build_future(moving, faster);
+    REQUIRE(!default_future.empty());
+    REQUIRE(!faster_future.empty());
+    CHECK(default_future.back().velocity.x == doctest::Approx(6.0f));
+    CHECK(faster_future.back().velocity.x > default_future.back().velocity.x);
+
+    mm_driver::CapsuleState stopping;
+    stopping.velocity = Vector3(10.f, 0.f, 0.f);
+    stopping.target_velocity = Vector3();
+    const std::vector<mm_driver::TrajectoryPoint> default_decel_future =
+        mm_driver::build_future(stopping, mm_driver::PolicyParams());
+    mm_driver::PolicyParams gentler;
+    gentler.deceleration = mm_driver::DECELERATION * 0.5;
+    const std::vector<mm_driver::TrajectoryPoint> gentler_future =
+        mm_driver::build_future(stopping, gentler);
+    CHECK(default_decel_future.back().velocity.x == doctest::Approx(2.0f));
+    CHECK(gentler_future.back().velocity.x > default_decel_future.back().velocity.x);
+}
+
+TEST_CASE("a configured idle rest speed flips the idle gate") {
+    auto idle_bias_for = [](double p_rest_speed) {
+        mm_driver::QueryPolicy policy;
+        mm_driver::PolicyParams params;
+        params.idle_bias_rest_speed = p_rest_speed;
+        policy.configure(params);
+        mm_driver::CapsuleState state;
+        state.intent_zero = true;
+        state.velocity = Vector3(0.1f, 0.f, 0.f);
+        policy.submit(state, 1.0 / mm_driver::QUERY_RATE_HZ);
+        return policy.last().idle_bias;
+    };
+    CHECK_FALSE(idle_bias_for(mm_driver::IDLE_BIAS_REST_SPEED));
+    CHECK(idle_bias_for(0.2));
+}
+
+TEST_CASE("a configured turn-in-place aim rate flips the turn-in-place gate") {
+    auto turn_in_place_for = [](double p_rate_deg) {
+        mm_driver::QueryPolicy policy;
+        mm_driver::PolicyParams params;
+        params.turn_in_place_aim_rate_deg = p_rate_deg;
+        policy.configure(params);
+        mm_driver::CapsuleState state;
+        state.intent_zero = false;
+        state.rotation_mode = mm_driver::ROTATION_AIM_LOCK;
+        // 0.5 deg per query at 30 Hz = 15 deg/s.
+        state.aim_yaw = 0.5 * Math_PI / 180.0;
+        policy.submit(state, 1.0 / mm_driver::QUERY_RATE_HZ);
+        return policy.last().turn_in_place;
+    };
+    CHECK_FALSE(turn_in_place_for(mm_driver::TURN_IN_PLACE_AIM_RATE_DEG));
+    CHECK(turn_in_place_for(10.0));
+}

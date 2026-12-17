@@ -13,10 +13,20 @@
 #include <godot_cpp/classes/skeleton3d.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
 
 #include <vector>
+
+inline PackedFloat64Array default_past_point_ages() {
+    PackedFloat64Array ages;
+    ages.resize(mm_driver::PAST_POINT_COUNT);
+    for (int index = 0; index < mm_driver::PAST_POINT_COUNT; ++index) {
+        ages.set(index, mm_driver::PAST_POINT_AGES[index]);
+    }
+    return ages;
+}
 
 // Thin capsule query driver (change `capsule-only-addon-rewrite`, design D1/D2).
 //
@@ -99,6 +109,17 @@ public:
     // production path never builds a per-query dictionary (TD-009).
     GETSET(bool, record_query_snapshot, false);
 
+    // Query Policy (change `externalize-query-policy`, design D1/D2): the
+    // runtime-tunable policy numbers. Defaults equal the published constants in
+    // `query_driver_policy.h`; validated and resolved ONCE at ready into
+    // `_params` / `_policy.configure` (never read per frame).
+    GETSET(double, query_rate_hz, mm_driver::QUERY_RATE_HZ);
+    GETSET(PackedFloat64Array, past_point_ages, default_past_point_ages());
+    GETSET(double, idle_bias_rest_speed, mm_driver::IDLE_BIAS_REST_SPEED);
+    GETSET(double, turn_in_place_aim_rate_deg, mm_driver::TURN_IN_PLACE_AIM_RATE_DEG);
+    GETSET(double, trajectory_acceleration, mm_driver::ACCELERATION);
+    GETSET(double, trajectory_deceleration, mm_driver::DECELERATION);
+
 protected:
     static void _bind_methods();
     void _notification(int p_what);
@@ -125,6 +146,7 @@ private:
     static AnimationNode* _find_named_node(AnimationNode* p_root, const StringName& p_name);
 
     mm_driver::QueryPolicy _policy;
+    mm_driver::PolicyParams _params;
     mm_driver::OffsetState _offset;
     mm_driver::OffsetParams _offset_params;
     AnimationTree* _animation_tree = nullptr;

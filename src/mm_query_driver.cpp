@@ -10,6 +10,7 @@
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 
+#include <cmath>
 #include <functional>
 
 using namespace godot;
@@ -96,6 +97,14 @@ void MMQueryDriver::_bind_methods() {
     BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::OBJECT, skeleton, PROPERTY_HINT_NODE_TYPE, "Skeleton3D");
     BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::STRING_NAME, blend_node_name, PROPERTY_HINT_NONE, "");
     BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::STRING_NAME, library_name, PROPERTY_HINT_NONE, "");
+
+    ADD_GROUP("Query Policy", "");
+    BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::FLOAT, query_rate_hz);
+    BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::PACKED_FLOAT64_ARRAY, past_point_ages);
+    BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::FLOAT, idle_bias_rest_speed);
+    BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::FLOAT, turn_in_place_aim_rate_deg);
+    BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::FLOAT, trajectory_acceleration);
+    BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::FLOAT, trajectory_deceleration);
 
     ADD_GROUP("Diagnostics", "");
     BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::BOOL, record_query_snapshot);
@@ -218,6 +227,70 @@ void MMQueryDriver::_resolve_configuration() {
         }
         return;
     }
+
+    // Query Policy numeric validation (design D4, loud fail - never a silent
+    // clamp). A failure leaves the driver unconfigured: no queries submitted.
+    PackedStringArray policy_issues;
+    if (!std::isfinite(query_rate_hz) || !(query_rate_hz > 0.0)) {
+        policy_issues.append(
+            vformat("'query_rate_hz' must be finite and > 0 (got %s)", query_rate_hz));
+    }
+    if (past_point_ages.size() != mm_driver::PAST_POINT_COUNT) {
+        policy_issues.append(vformat(
+            "'past_point_ages' must hold exactly %d entries (got %d)",
+            mm_driver::PAST_POINT_COUNT,
+            past_point_ages.size()));
+    } else {
+        double previous_age = -1.0;
+        for (int index = 0; index < past_point_ages.size(); ++index) {
+            const double age = past_point_ages[index];
+            if (!std::isfinite(age) || !(age > 0.0)) {
+                policy_issues.append(vformat(
+                    "'past_point_ages' entry %d must be finite and > 0 (got %s)", index, age));
+            } else if (index > 0 && !(age > previous_age)) {
+                policy_issues.append(vformat(
+                    "'past_point_ages' must be strictly ascending (entry %d is %s after %s)",
+                    index,
+                    age,
+                    previous_age));
+            }
+            previous_age = age;
+        }
+    }
+    if (!std::isfinite(idle_bias_rest_speed) || !(idle_bias_rest_speed >= 0.0)) {
+        policy_issues.append(vformat(
+            "'idle_bias_rest_speed' must be finite and >= 0 (got %s)", idle_bias_rest_speed));
+    }
+    if (!std::isfinite(turn_in_place_aim_rate_deg) || !(turn_in_place_aim_rate_deg > 0.0)) {
+        policy_issues.append(vformat(
+            "'turn_in_place_aim_rate_deg' must be finite and > 0 (got %s)",
+            turn_in_place_aim_rate_deg));
+    }
+    if (!std::isfinite(trajectory_acceleration) || !(trajectory_acceleration > 0.0)) {
+        policy_issues.append(vformat(
+            "'trajectory_acceleration' must be finite and > 0 (got %s)", trajectory_acceleration));
+    }
+    if (!std::isfinite(trajectory_deceleration) || !(trajectory_deceleration > 0.0)) {
+        policy_issues.append(vformat(
+            "'trajectory_deceleration' must be finite and > 0 (got %s)", trajectory_deceleration));
+    }
+    if (!policy_issues.is_empty()) {
+        for (int index = 0; index < policy_issues.size(); ++index) {
+            ERR_PRINT(vformat("MMQueryDriver: %s", policy_issues[index]));
+        }
+        return;
+    }
+    // Resolve the policy numbers ONCE at ready. The hot path reads `_params`
+    // (via the configured `_policy`) and never touches the properties.
+    _params.query_rate_hz = query_rate_hz;
+    for (int index = 0; index < mm_driver::PAST_POINT_COUNT; ++index) {
+        _params.past_point_ages[static_cast<size_t>(index)] = past_point_ages[index];
+    }
+    _params.idle_bias_rest_speed = idle_bias_rest_speed;
+    _params.turn_in_place_aim_rate_deg = turn_in_place_aim_rate_deg;
+    _params.acceleration = trajectory_acceleration;
+    _params.deceleration = trajectory_deceleration;
+    _policy.configure(_params);
 
     _motion_node = _find_named_node(animation_tree->get_tree_root().ptr(), blend_node_name);
     const Ref<MMAnimationLibrary> library = animation_tree->get_animation_library(library_name);
@@ -348,7 +421,7 @@ void MMQueryDriver::submit_capsule_state(
 // the startup-snap restore. Runs on the controller push (before the mixer),
 // which is the timing the deleted GDScript bridge used.
 void MMQueryDriver::_apply_policy(const mm_driver::QueryResult& p_result) {
-    const double step = 1.0 / mm_driver::QUERY_RATE_HZ;
+    const double step = 1.0 / _params.query_rate_hz;
     // Restore happens on the submission AFTER the first query result (the
     // two-step startup snap), never inside the result callback.
     _restore_transition_halflife();

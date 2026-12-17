@@ -4,6 +4,7 @@
 #include "common.h"
 #include "mm_animation_library.h"
 #include "intent_delta.h"
+#include "selection_decision.h"
 
 #include <godot_cpp/classes/animation_node_extension.hpp>
 
@@ -29,6 +30,17 @@ public:
     GETSET(int, class_change_dwell, 2)
     GETSET(float, velocity_change_threshold, 50.0f)
     GETSET(float, facing_change_threshold, 0.5f)
+    // Selection windows (change `externalize-query-policy`, design D3/D4):
+    // runtime-authored data, defaults = the published constants. Custom
+    // accessors because the setters validate loudly (non-finite/negative
+    // rejected; cross-field rule take_commitment_seconds <
+    // transition_handoff_seconds) and keep the last valid value.
+    float transition_handoff_seconds{mm_selection::TRANSITION_CLIP_HANDOFF_SECONDS};
+    float get_transition_handoff_seconds() const { return transition_handoff_seconds; }
+    void set_transition_handoff_seconds(float p_value);
+    float take_commitment_seconds{mm_selection::TAKE_COMMITMENT_SECONDS};
+    float get_take_commitment_seconds() const { return take_commitment_seconds; }
+    void set_take_commitment_seconds(float p_value);
 
     bool blending_enabled{true};
     bool get_blending_enabled() const;
