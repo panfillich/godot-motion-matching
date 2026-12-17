@@ -83,6 +83,9 @@ public:
     // rollback path only).
     GETSET(bool, skeleton_follow_body, false);
     GETSET(bool, use_raw_pose_snapshot, true);
+    // Stage-order change A/B switch (design D4): false = exact pre-change pose
+    // path (step-1 behavior-neutral gate), true = filter at the stage point.
+    GETSET(bool, inertialization_enabled, true);
 
 protected:
     static void _bind_methods();
@@ -101,10 +104,11 @@ private:
     // Captures the mixer-output pose (called first on `mixer_applied`, before
     // the GDScript presentation modifiers write the live skeleton).
     void _capture_raw_pose();
-    // Inertialization pose assembly (fork, fix-ki018-pose-seam-blend task 2B.3):
-    // runs after the raw snapshot and the child presentation modifiers.
+    // Single bone-pipeline subscriber and stage dispatcher (design D1):
+    // raw snapshot first (KI-043), pose-layer stage, filter, constraint stage.
+    void _on_mixer_applied();
     void _apply_inertialization_pose();
-    void _record_final_pose();
+    void _ensure_filter_layout(int32_t p_bone_count);
     MMAnimationNode* _resolve_motion_matching_node();
     void _refresh_animated_mask(const StringName& p_clip_name, int32_t p_bone_count);
     mm_inertialization::PoseSample _read_local_pose(int32_t p_bone) const;
@@ -133,17 +137,15 @@ private:
     int64_t _query_pose_updates{0};
     int32_t _root_bone_idx{-1};
 
-    // Inertialization pose assembly state (fork, fix-ki018-pose-seam-blend):
-    // fixed-size buffers resized once per skeleton, no per-tick allocation.
+    // Inertialization filter-point state (pose-pipeline-stage-order): record ==
+    // apply at the point between the layer and constraint stages. Fixed-size
+    // buffers resized once per skeleton, no per-tick allocation.
     MMAnimationNode* _motion_matching_node{nullptr};
-    int64_t _last_inertialization_serial{0};
-    bool _inertialization_state_initialized{false};
-    bool _inertialization_active{false};
-    double _inertialization_elapsed{0.0};
-    double _inertialization_end{0.0};
-    std::vector<mm_inertialization::PoseOffset> _inertialization_offsets;
-    std::vector<mm_inertialization::PoseSample> _displayed_poses;
-    std::vector<mm_inertialization::PoseSample> _displayed_poses_previous;
+    mm_inertialization::FilterPointState _filter_state;
+    std::vector<mm_inertialization::PoseSample> _filter_target;
+    std::vector<mm_inertialization::PoseSample> _filter_output;
+    std::vector<bool> _filter_mask;
+    std::vector<bool> _filter_written;
     std::vector<bool> _position_bone_mask;
     std::vector<bool> _rotation_bone_mask;
     std::vector<bool> _scale_bone_mask;

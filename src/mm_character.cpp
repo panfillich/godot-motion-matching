@@ -178,6 +178,18 @@ void MMCharacter::_write_local_pose(int32_t p_bone, const mm_inertialization::Po
     if (skeleton == nullptr) {
         return;
     }
+    // Finiteness guard (KI-029/KI-036): a poisoned offset must never reach a
+    // bone write; leave the target pose animating instead.
+    for (int index = 0; index < 3; ++index) {
+        if (!std::isfinite(p_pose.pos[index]) || !std::isfinite(p_pose.scale[index])) {
+            return;
+        }
+    }
+    for (int index = 0; index < 4; ++index) {
+        if (!std::isfinite(p_pose.rot[index])) {
+            return;
+        }
+    }
     skeleton->set_bone_pose_position(p_bone, Vector3(p_pose.pos[0], p_pose.pos[1], p_pose.pos[2]));
     skeleton->set_bone_pose_rotation(p_bone, Quaternion(p_pose.rot[0], p_pose.rot[1], p_pose.rot[2], p_pose.rot[3]));
     skeleton->set_bone_pose_scale(p_bone, Vector3(p_pose.scale[0], p_pose.scale[1], p_pose.scale[2]));
@@ -235,29 +247,30 @@ void MMCharacter::_refresh_animated_mask(const StringName& p_clip_name, int32_t 
     }
 }
 
-void MMCharacter::_record_final_pose() {
-    if (skeleton == nullptr) {
+void MMCharacter::_ensure_filter_layout(int32_t p_bone_count) {
+    const size_t count = static_cast<size_t>(p_bone_count);
+    if (_filter_target.size() == count && _filter_output.size() == count &&
+        _filter_mask.size() == count && _filter_written.size() == count &&
+        _position_bone_mask.size() == count) {
         return;
     }
-    const int32_t bone_count = skeleton->get_bone_count();
-    if (bone_count <= 0) {
-        return;
+    _filter_target.assign(count, mm_inertialization::PoseSample());
+    _filter_output.assign(count, mm_inertialization::PoseSample());
+    _filter_written.assign(count, false);
+    _filter_mask.assign(count, false);
+    for (int32_t bone = 0; bone < p_bone_count; ++bone) {
+        // The skeleton root (no parent) carries root motion and the foot-lock
+        // body drop: it is never offset by inertialization.
+        _filter_mask[static_cast<size_t>(bone)] = skeleton != nullptr && skeleton->get_bone_parent(bone) >= 0;
     }
-    if (static_cast<int32_t>(_displayed_poses.size()) != bone_count) {
-        _displayed_poses.assign(static_cast<size_t>(bone_count), mm_inertialization::PoseSample());
-        _displayed_poses_previous.assign(static_cast<size_t>(bone_count), mm_inertialization::PoseSample());
-        for (int32_t bone = 0; bone < bone_count; ++bone) {
-            const mm_inertialization::PoseSample current = _read_local_pose(bone);
-            _displayed_poses[static_cast<size_t>(bone)] = current;
-            _displayed_poses_previous[static_cast<size_t>(bone)] = current;
-        }
-        return;
-    }
-    for (int32_t bone = 0; bone < bone_count; ++bone) {
-        const size_t slot = static_cast<size_t>(bone);
-        _displayed_poses_previous[slot] = _displayed_poses[slot];
-        _displayed_poses[slot] = _read_local_pose(bone);
-    }
+    _position_bone_mask.assign(count, false);
+    _rotation_bone_mask.assign(count, false);
+    _scale_bone_mask.assign(count, false);
+    _animated_mask_valid = false;
+    mm_inertialization::filter_point_reset(_filter_state);
+    _filter_state.cache.assign(count, mm_inertialization::PoseSample());
+    _filter_state.previous.assign(count, mm_inertialization::PoseSample());
+    _filter_state.offsets.assign(count, mm_inertialization::PoseOffset());
 }
 
 void MMCharacter::_apply_inertialization_pose() {
@@ -268,106 +281,60 @@ void MMCharacter::_apply_inertialization_pose() {
     if (bone_count <= 0) {
         return;
     }
-    if (static_cast<int32_t>(_displayed_poses.size()) != bone_count) {
-        _displayed_poses.assign(static_cast<size_t>(bone_count), mm_inertialization::PoseSample());
-        _displayed_poses_previous.assign(static_cast<size_t>(bone_count), mm_inertialization::PoseSample());
-        for (int32_t bone = 0; bone < bone_count; ++bone) {
-            const mm_inertialization::PoseSample current = _read_local_pose(bone);
-            _displayed_poses[static_cast<size_t>(bone)] = current;
-            _displayed_poses_previous[static_cast<size_t>(bone)] = current;
-        }
-        _inertialization_offsets.assign(static_cast<size_t>(bone_count), mm_inertialization::PoseOffset());
-        _position_bone_mask.assign(static_cast<size_t>(bone_count), false);
-        _rotation_bone_mask.assign(static_cast<size_t>(bone_count), false);
-        _scale_bone_mask.assign(static_cast<size_t>(bone_count), false);
-        _animated_mask_valid = false;
-        _last_inertialization_serial = 0;
-        _inertialization_state_initialized = false;
-        _inertialization_active = false;
-        _inertialization_elapsed = 0.0;
-        _inertialization_end = 0.0;
+    if (static_cast<int32_t>(_filter_target.size()) != bone_count) {
+        _ensure_filter_layout(bone_count);
     }
     double delta_time = static_cast<double>(get_physics_process_delta_time());
     if (!(delta_time > 0.0) || !std::isfinite(delta_time)) {
         delta_time = 1.0 / 60.0;
     }
+    for (int32_t bone = 0; bone < bone_count; ++bone) {
+        _filter_target[static_cast<size_t>(bone)] = _read_local_pose(bone);
+    }
+    int64_t serial = _filter_state.last_serial;
+    bool inertialized = false;
     MMAnimationNode* node = _resolve_motion_matching_node();
     if (node != nullptr) {
-        const int64_t serial = node->get_inertialization_serial();
-        const bool inertialized = node->is_last_transition_inertialized();
-        if (!_inertialization_state_initialized) {
-            _inertialization_state_initialized = true;
-            _last_inertialization_serial = serial;
-        } else if (serial != _last_inertialization_serial) {
-            _last_inertialization_serial = serial;
-            if (inertialized) {
-                double end = 0.0;
-                for (int32_t bone = 0; bone < bone_count; ++bone) {
-                    const size_t slot = static_cast<size_t>(bone);
-                    const mm_inertialization::PoseSample target = _read_local_pose(bone);
-                    const mm_inertialization::PoseOffset offset = mm_inertialization::capture_pose_offset(
-                        _displayed_poses[slot],
-                        _displayed_poses_previous[slot],
-                        target,
-                        delta_time,
-                        mm_inertialization::DEFAULT_BLEND_TIME);
-                    _inertialization_offsets[slot] = offset;
-                    if (offset.end > end) {
-                        end = offset.end;
-                    }
-                }
-                _inertialization_elapsed = 0.0;
-                _inertialization_end = end;
-                _inertialization_active = end > 0.0;
-            } else {
-                // Below the population threshold the node keeps the existing
-                // cross-fade mechanism; an older inertialization offset must not
-                // ride on top of that full-weight cross-fade pose.
-                _inertialization_active = false;
-            }
-        } else if (_inertialization_active) {
-            _inertialization_elapsed += delta_time;
-            if (_inertialization_elapsed >= _inertialization_end) {
-                _inertialization_active = false;
-            }
-        }
+        serial = node->get_inertialization_serial();
+        inertialized = node->is_last_transition_inertialized();
         _refresh_animated_mask(node->get_current_animation_name(), bone_count);
     }
-    if (!_inertialization_active) {
+    const bool wrote = mm_inertialization::filter_point_step(
+        _filter_state,
+        serial,
+        inertialized,
+        delta_time,
+        _filter_target,
+        _filter_mask,
+        mm_inertialization::DEFAULT_BLEND_TIME,
+        _filter_output,
+        _filter_written);
+    if (!wrote) {
         return;
     }
     for (int32_t bone = 0; bone < bone_count; ++bone) {
         const size_t slot = static_cast<size_t>(bone);
-        if (slot >= _position_bone_mask.size()) {
+        if (slot >= _filter_written.size() || !_filter_written[slot]) {
             continue;
         }
-        const mm_inertialization::PoseSample target = _read_local_pose(bone);
-        const mm_inertialization::PoseSample with_offset =
-            mm_inertialization::apply_pose_offset(_inertialization_offsets[slot], _inertialization_elapsed, target);
-        mm_inertialization::PoseSample output = target;
-        bool wrote = false;
-        if (_position_bone_mask[slot]) {
-            for (int index = 0; index < 3; ++index) {
-                output.pos[index] = with_offset.pos[index];
-            }
-            wrote = true;
+        if (!_filter_mask[slot]) {
+            continue;
         }
-        if (_rotation_bone_mask[slot]) {
-            for (int index = 0; index < 4; ++index) {
-                output.rot[index] = with_offset.rot[index];
-            }
-            wrote = true;
-        }
-        if (_scale_bone_mask[slot]) {
-            for (int index = 0; index < 3; ++index) {
-                output.scale[index] = with_offset.scale[index];
-            }
-            wrote = true;
-        }
-        if (wrote) {
-            _write_local_pose(bone, output);
-        }
+        _write_local_pose(bone, _filter_output[slot]);
     }
+}
+
+// Sole `mixer_applied` subscriber (design D1): raw query snapshot first
+// (KI-043), then the pose-space layers, the inertialization filter (single
+// record+apply point), and the world-space constraint solvers. Stage order is
+// explicit here and never depends on connection order or process priority.
+void MMCharacter::_on_mixer_applied() {
+    _capture_raw_pose();
+    emit_signal("pose_layer_stage_reached");
+    if (inertialization_enabled) {
+        _apply_inertialization_pose();
+    }
+    emit_signal("pose_constraint_stage_reached");
 }
 
 PackedFloat32Array MMCharacter::get_raw_pose_sample() const {
@@ -446,9 +413,13 @@ void MMCharacter::_bind_methods() {
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::OBJECT, skeleton, PROPERTY_HINT_NODE_TYPE, "Skeleton3D");
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::OBJECT, animation_tree, PROPERTY_HINT_NODE_TYPE, "AnimationTree");
 
+    ADD_SIGNAL(MethodInfo("pose_layer_stage_reached"));
+    ADD_SIGNAL(MethodInfo("pose_constraint_stage_reached"));
+
     ADD_GROUP("Presentation", "");
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, skeleton_follow_body);
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, use_raw_pose_snapshot);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, inertialization_enabled);
 
     // Kept because the bake-time trajectory feature reads them
     // (MMTrajectoryFeature::setup_skeleton); they shape the query, they do not
@@ -483,35 +454,25 @@ void MMCharacter::_notification(int p_what) {
         }
     } break;
     case NOTIFICATION_ENTER_TREE: {
-        // Connect before the child presentation modifiers connect in their
-        // `_ready`: signal connections run in insertion order, so this handler
-        // samples the raw mixer output before any bone-writing presentation
-        // layer (KI-043, `movement-model-c` task 2.3).
+        // The sole mixer_applied subscriber (design D1): one handler owns the
+        // raw snapshot, the two stage emits and the filter point. No bone
+        // writer depends on connection order or process priority.
         if (animation_tree) {
-            const Callable raw_pose_callback = callable_mp(this, &MMCharacter::_capture_raw_pose);
-            if (!animation_tree->is_connected("mixer_applied", raw_pose_callback)) {
-                animation_tree->connect("mixer_applied", raw_pose_callback);
+            const Callable mixer_callback = callable_mp(this, &MMCharacter::_on_mixer_applied);
+            if (!animation_tree->is_connected("mixer_applied", mixer_callback)) {
+                animation_tree->connect("mixer_applied", mixer_callback);
             }
         }
     } break;
     case NOTIFICATION_EXIT_TREE: {
         if (animation_tree && animation_tree->is_inside_tree()) {
-            const Callable raw_pose_callback = callable_mp(this, &MMCharacter::_capture_raw_pose);
-            if (animation_tree->is_connected("mixer_applied", raw_pose_callback)) {
-                animation_tree->disconnect("mixer_applied", raw_pose_callback);
-            }
-            const Callable inertialization_callback = callable_mp(this, &MMCharacter::_apply_inertialization_pose);
-            if (animation_tree->is_connected("mixer_applied", inertialization_callback)) {
-                animation_tree->disconnect("mixer_applied", inertialization_callback);
-            }
-            const Callable final_pose_callback = callable_mp(this, &MMCharacter::_record_final_pose);
-            if (animation_tree->is_connected("mixer_applied", final_pose_callback)) {
-                animation_tree->disconnect("mixer_applied", final_pose_callback);
+            const Callable mixer_callback = callable_mp(this, &MMCharacter::_on_mixer_applied);
+            if (animation_tree->is_connected("mixer_applied", mixer_callback)) {
+                animation_tree->disconnect("mixer_applied", mixer_callback);
             }
         }
         _motion_matching_node = nullptr;
-        _inertialization_state_initialized = false;
-        _inertialization_active = false;
+        mm_inertialization::filter_point_reset(_filter_state);
         _animated_mask_valid = false;
     } break;
     case NOTIFICATION_READY: {
@@ -525,19 +486,6 @@ void MMCharacter::_notification(int p_what) {
             // The mixer must apply on the physics tick so the raw capture (and
             // the query) see a physics-order pose (KI-043).
             animation_tree->set_callback_mode_process(AnimationMixer::ANIMATION_CALLBACK_MODE_PROCESS_PHYSICS);
-            // Inertialization is a post-process on the presented pose:
-            // connected in READY after the child presentation modifiers
-            // connected in their own READY, so it runs last on mixer_applied
-            // while the raw query snapshot handler above still runs first. The
-            // recorder runs after it and caches the final output.
-            const Callable inertialization_callback = callable_mp(this, &MMCharacter::_apply_inertialization_pose);
-            if (!animation_tree->is_connected("mixer_applied", inertialization_callback)) {
-                animation_tree->connect("mixer_applied", inertialization_callback);
-            }
-            const Callable final_pose_callback = callable_mp(this, &MMCharacter::_record_final_pose);
-            if (!animation_tree->is_connected("mixer_applied", final_pose_callback)) {
-                animation_tree->connect("mixer_applied", final_pose_callback);
-            }
         }
 
         if (skeleton && animation_tree) {

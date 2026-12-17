@@ -170,6 +170,111 @@ TEST_CASE("inertialization: pose offset captures the switch and returns the pure
     CHECK(std::isfinite(safe.pos[0]));
 }
 
+TEST_CASE("inertialization filter point: record and apply at the same point keep the switch continuous") {
+    using namespace mm_inertialization;
+    FilterPointState state;
+    const size_t count = 2;
+    const std::vector<bool> mask = { false, true }; // bone 0 is the skeleton root.
+    std::vector<PoseSample> target(count);
+    target[0] = rest_pose();
+    target[1] = rest_pose();
+    target[1].pos[0] = 1.0;
+    target[1].rot[2] = std::sin(0.3);
+    target[1].rot[3] = std::cos(0.3);
+    std::vector<PoseSample> out;
+    std::vector<bool> written;
+    // First match: bypass, record the current filter-point pose.
+    CHECK_FALSE(filter_point_step(state, 0, false, 1.0 / 60.0, target, mask, DEFAULT_BLEND_TIME, out, written));
+    CHECK(state.initialized);
+    CHECK(near(out[1].pos[0], 1.0));
+    // A non-switch tick records the new post-layer pose (source for next tick).
+    std::vector<PoseSample> moved = target;
+    moved[1].pos[0] = 0.8;
+    CHECK_FALSE(filter_point_step(state, 0, false, 1.0 / 60.0, moved, mask, DEFAULT_BLEND_TIME, out, written));
+    // Switch tick: an inertialized switch starts the offset at the cached
+    // previous filter-point pose, so at elapsed 0 the output equals the record
+    // pose (record point == apply point, continuity preserved).
+    std::vector<PoseSample> switched = target;
+    switched[1].pos[0] = 0.2;
+    switched[1].pos[1] = 1.3;
+    const bool wrote = filter_point_step(state, 1, true, 1.0 / 60.0, switched, mask, DEFAULT_BLEND_TIME, out, written);
+    CHECK(wrote);
+    CHECK(written[1]);
+    CHECK_FALSE(written[0]);
+    CHECK(near(out[1].pos[0], 0.8, 1e-6));
+    CHECK(near(out[1].pos[1], 1.0, 1e-6));
+    // The output pose is what gets recorded for the next tick.
+    CHECK(near(state.cache[1].pos[0], out[1].pos[0], 1e-12));
+    // Root is excluded: never offset, never written, cache follows the target.
+    CHECK(near(out[0].pos[0], target[0].pos[0], 1e-12));
+    CHECK(near(state.cache[0].pos[0], target[0].pos[0], 1e-12));
+    // The offset decays and expires back to the target pose.
+    bool finished = false;
+    for (int step = 0; step < 30; ++step) {
+        const bool still_writing = filter_point_step(state, 1, true, 1.0 / 60.0, switched, mask, DEFAULT_BLEND_TIME, out, written);
+        if (!still_writing) {
+            finished = true;
+            CHECK(near(out[1].pos[0], switched[1].pos[0], 1e-9));
+            break;
+        }
+        CHECK(std::abs(out[1].pos[0] - switched[1].pos[0]) <= std::abs(state.cache[1].pos[0] - switched[1].pos[0]) + 0.5);
+    }
+    CHECK(finished);
+}
+
+TEST_CASE("inertialization filter point: first match, cross-fade switch and reset bypass the offset") {
+    using namespace mm_inertialization;
+    FilterPointState state;
+    const std::vector<bool> mask = { true };
+    std::vector<PoseSample> first(1, rest_pose());
+    first[0].pos[0] = 0.5;
+    std::vector<PoseSample> out;
+    std::vector<bool> written;
+    // First match bypasses: output is the target, nothing written.
+    CHECK_FALSE(filter_point_step(state, 0, false, 1.0 / 60.0, first, mask, DEFAULT_BLEND_TIME, out, written));
+    CHECK_FALSE(written[0]);
+    CHECK(near(out[0].pos[0], 0.5));
+    // A switch that selected the cross-fade path bypasses inertialization.
+    std::vector<PoseSample> second(1, rest_pose());
+    second[0].pos[0] = -1.0;
+    CHECK_FALSE(filter_point_step(state, 1, false, 1.0 / 60.0, second, mask, DEFAULT_BLEND_TIME, out, written));
+    CHECK_FALSE(written[0]);
+    CHECK(near(out[0].pos[0], -1.0));
+    CHECK(near(state.cache[0].pos[0], -1.0));
+    // Teleport/respawn reset: next step bypasses even on a switch serial.
+    filter_point_reset(state);
+    CHECK_FALSE(state.initialized);
+    std::vector<PoseSample> teleported(1, rest_pose());
+    teleported[0].pos[0] = 12.0;
+    CHECK_FALSE(filter_point_step(state, 2, true, 1.0 / 60.0, teleported, mask, DEFAULT_BLEND_TIME, out, written));
+    CHECK_FALSE(written[0]);
+    CHECK(near(out[0].pos[0], 12.0));
+}
+
+TEST_CASE("inertialization filter point: skeleton root is never offset or written") {
+    using namespace mm_inertialization;
+    FilterPointState state;
+    const std::vector<bool> mask = { false, true };
+    std::vector<PoseSample> pose(2, rest_pose());
+    pose[1].pos[0] = 1.0;
+    std::vector<PoseSample> out;
+    std::vector<bool> written;
+    filter_point_step(state, 0, false, 1.0 / 60.0, pose, mask, DEFAULT_BLEND_TIME, out, written);
+    filter_point_step(state, 0, false, 1.0 / 60.0, pose, mask, DEFAULT_BLEND_TIME, out, written);
+    std::vector<PoseSample> switched = pose;
+    // A huge root jump (root motion / body drop) must not feed an offset.
+    switched[0].pos[1] = 50.0;
+    switched[0].rot[2] = std::sin(0.8);
+    switched[0].rot[3] = std::cos(0.8);
+    switched[1].pos[0] = 0.1;
+    filter_point_step(state, 1, true, 1.0 / 60.0, switched, mask, DEFAULT_BLEND_TIME, out, written);
+    CHECK_FALSE(written[0]);
+    CHECK(out[0].pos[1] == switched[0].pos[1]);
+    CHECK(out[0].rot[2] == switched[0].rot[2]);
+    CHECK(out[0].rot[3] == switched[0].rot[3]);
+    CHECK(written[1]);
+}
+
 TEST_CASE("inertialization: seam selector keeps low and unknown gaps on the cross-fade path") {
     using namespace mm_inertialization;
     CHECK_FALSE(should_inertialize(-1.0, 2.0));

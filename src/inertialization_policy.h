@@ -9,6 +9,9 @@
 // captured; the target clip alone plays and the offset decays on a quintic curve
 // with zero value/velocity/acceleration at the end of the blend window. Kept out
 // of the Godot nodes so the capture/decay/expiry contract is doctest-pinned.
+#include <cstdint>
+#include <vector>
+
 namespace mm_inertialization {
 
 // Published default transition duration (seconds); not tuned to regression cases.
@@ -100,5 +103,46 @@ PoseSample apply_pose_offset(const PoseOffset& offset, double elapsed, const Pos
 // Seam selection predicate (pure): a non-negative gap at/above the documented
 // population threshold uses inertialization; lower/unknown gaps keep cross-fade.
 bool should_inertialize(double gap, double min_gap);
+
+// Filter-point integration state (pose-pipeline-stage-order, design D3):
+// owns the per-bone record cache and active offset decay. Both the record and
+// the apply happen at this single filter point (post pose-space layers, pre
+// world-space constraints), so the offset source is always the previous tick's
+// filter-point pose and the output of this tick is what gets recorded next.
+// Engine-free so the identity, first-tick/teleport bypass and root exclusion
+// are doctest-pinned.
+struct FilterPointState {
+    bool initialized = false;
+    bool active = false;
+    int64_t last_serial = 0;
+    double elapsed = 0.0;
+    double end = 0.0;
+    std::vector<PoseSample> cache;    // last filter-point pose (record)
+    std::vector<PoseSample> previous; // one tick before `cache` (source velocity)
+    std::vector<PoseOffset> offsets;
+};
+
+// Drops the cache (teleport / respawn / skeleton change): the next step
+// bypasses inertialization and records the then-current pose.
+void filter_point_reset(FilterPointState& state);
+
+// Advances the filter point by one tick. `target` is the post-layer pose of
+// every bone; `mask` is false for the skeleton root (never offset or written).
+// `serial` advances on every accepted clip switch; `inertialized` says whether
+// that switch uses the filter (the first match and non-inertialized switches
+// bypass it). Returns true when at least one masked bone received a decayed
+// offset; `out` always receives the filter-point pose to present and `written`
+// flags the bones whose pose must be written back. Non-finite inputs or poses
+// never produce a non-finite offset or output.
+bool filter_point_step(
+    FilterPointState& state,
+    int64_t serial,
+    bool inertialized,
+    double delta_time,
+    const std::vector<PoseSample>& target,
+    const std::vector<bool>& mask,
+    double blend_time,
+    std::vector<PoseSample>& out,
+    std::vector<bool>& written);
 
 } // namespace mm_inertialization

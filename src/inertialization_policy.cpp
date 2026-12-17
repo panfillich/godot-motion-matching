@@ -353,4 +353,125 @@ bool should_inertialize(double gap, double min_gap) {
     return gap >= min_gap;
 }
 
+void filter_point_reset(FilterPointState& state) {
+    state.initialized = false;
+    state.active = false;
+    state.last_serial = 0;
+    state.elapsed = 0.0;
+    state.end = 0.0;
+    state.cache.clear();
+    state.previous.clear();
+    state.offsets.clear();
+}
+
+bool filter_point_step(
+    FilterPointState& state,
+    int64_t serial,
+    bool inertialized,
+    double delta_time,
+    const std::vector<PoseSample>& target,
+    const std::vector<bool>& mask,
+    double blend_time,
+    std::vector<PoseSample>& out,
+    std::vector<bool>& written) {
+    const size_t count = target.size();
+    out = target;
+    written.assign(count, false);
+    if (count == 0 || mask.size() != count) {
+        filter_point_reset(state);
+        return false;
+    }
+    if (!finite_value(delta_time) || delta_time < 0.0) {
+        delta_time = 0.0;
+    }
+    if (state.cache.size() != count || state.previous.size() != count ||
+        state.offsets.size() != count) {
+        // Skeleton/bone-count change is a reset: the next step bypasses.
+        filter_point_reset(state);
+        state.cache.assign(count, PoseSample());
+        state.previous.assign(count, PoseSample());
+        state.offsets.assign(count, PoseOffset());
+    }
+    if (!state.initialized) {
+        // First match / teleport: record the current pose and bypass any offset.
+        for (size_t bone = 0; bone < count; ++bone) {
+            state.cache[bone] = target[bone];
+            state.previous[bone] = target[bone];
+            state.offsets[bone] = PoseOffset();
+        }
+        state.initialized = true;
+        state.active = false;
+        state.last_serial = serial;
+        state.elapsed = 0.0;
+        state.end = 0.0;
+        return false;
+    }
+    if (serial != state.last_serial) {
+        state.last_serial = serial;
+        state.elapsed = 0.0;
+        state.end = 0.0;
+        if (inertialized) {
+            for (size_t bone = 0; bone < count; ++bone) {
+                if (bone < mask.size() && mask[bone]) {
+                    const PoseOffset offset = capture_pose_offset(
+                        state.cache[bone],
+                        state.previous[bone],
+                        target[bone],
+                        delta_time,
+                        blend_time);
+                    state.offsets[bone] = offset;
+                    if (offset.end > state.end) {
+                        state.end = offset.end;
+                    }
+                } else {
+                    // The skeleton root is never offset.
+                    state.offsets[bone] = PoseOffset();
+                }
+            }
+            state.active = state.end > 0.0;
+        } else {
+            // Cross-fade / bypassed switch: no inertialization offset.
+            for (size_t bone = 0; bone < count; ++bone) {
+                state.offsets[bone] = PoseOffset();
+            }
+            state.active = false;
+        }
+    } else if (state.active) {
+        state.elapsed += delta_time;
+        if (state.elapsed >= state.end) {
+            state.active = false;
+        }
+    }
+    if (state.active) {
+        for (size_t bone = 0; bone < count; ++bone) {
+            if (bone >= mask.size() || !mask[bone]) {
+                continue;
+            }
+            if (!state.offsets[bone].active_at(state.elapsed)) {
+                continue;
+            }
+            const PoseSample filtered = apply_pose_offset(state.offsets[bone], state.elapsed, target[bone]);
+            if (!finite_pose(filtered)) {
+                out[bone] = target[bone];
+                continue;
+            }
+            out[bone] = filtered;
+            written[bone] = true;
+        }
+    }
+    // Record == apply: the cache stores the pose emitted at this filter point.
+    for (size_t bone = 0; bone < count; ++bone) {
+        state.previous[bone] = state.cache[bone];
+        state.cache[bone] = out[bone];
+    }
+    bool wrote_any = false;
+    for (size_t bone = 0; bone < count; ++bone) {
+        if (written[bone]) {
+            wrote_any = true;
+            break;
+        }
+    }
+    return wrote_any;
+}
+
 } // namespace mm_inertialization
