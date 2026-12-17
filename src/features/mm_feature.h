@@ -1,4 +1,4 @@
-#ifndef MM_FEATURE_H
+﻿#ifndef MM_FEATURE_H
 #define MM_FEATURE_H
 
 #include "common.h"
@@ -37,6 +37,11 @@ public:
     virtual PackedFloat32Array evaluate_runtime_data(const MMQueryInput& p_query_input) const = 0;
 
     virtual void display_data(const Ref<EditorNode3DGizmo>& p_gizmo, const Transform3D p_transform, const float* p_data) const {};
+
+    // Capability query: true when this feature provides the baked/queried pose
+    // data the query driver biases (MMBoneDataFeature). A different feature
+    // degrades by capability absence, not by concrete-type cast failure (D2).
+    virtual bool provides_pose_data() const { return false; }
 
     virtual float calculate_normalized_weight(int64_t p_feature_dim) const {
         return weight / get_dimension_count();

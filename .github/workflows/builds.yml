@@ -82,6 +82,18 @@ jobs:
         shell: bash
         run: scons test
 
+  # Literal guard (change `dehardcode-addon-names`, design D3): fails when a
+  # project-convention scene-name literal appears in `src/` outside the
+  # explicit allowlist (`literal-guard-allowlist.txt`, initially empty).
+  literal-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Reject banned scene-name literals in src/
+        run: python3 .github/scripts/literal_guard.py
+
   # Merges all the build artifacts together into a single godot-cpp-template artifact.
   # If you comment out this step, all the builds will be uploaded individually.
   merge:

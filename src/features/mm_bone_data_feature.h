@@ -1,4 +1,4 @@
-#ifndef MM_BONE_DATA_FEATURE_H
+﻿#ifndef MM_BONE_DATA_FEATURE_H
 #define MM_BONE_DATA_FEATURE_H
 
 #include "common.h"
@@ -23,6 +23,8 @@ public:
     virtual PackedFloat32Array evaluate_runtime_data(const MMQueryInput& p_query_input) const override;
 
     virtual void display_data(const Ref<EditorNode3DGizmo>& p_gizmo, const Transform3D p_transform, const float* p_data) const override;
+
+    virtual bool provides_pose_data() const override { return true; }
 
     GETSET(PackedStringArray, bone_names, PackedStringArray());
 

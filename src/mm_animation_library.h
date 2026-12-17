@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "algo/kd_tree.h"
 #include "common.h"
@@ -33,6 +33,8 @@ public:
     // Fork change (a): [start, start+count) of the first MMBoneDataFeature in
     // the normalized feature vector; false when the library has none.
     bool get_bone_feature_span(int32_t& r_start, int32_t& r_count) const;
+    // Capability query (D2): the first feature that provides pose data, or null.
+    Ref<MMFeature> find_pose_feature() const;
     // Length of the part of p_animation that goes into the database (see end_margin).
     double get_baked_length(const Ref<Animation>& p_animation) const;
     int64_t get_animation_pose_count(String p_animation_name) const;

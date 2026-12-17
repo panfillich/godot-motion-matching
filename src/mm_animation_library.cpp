@@ -332,12 +332,12 @@ int64_t MMAnimationLibrary::get_dim_count() const {
 bool MMAnimationLibrary::get_bone_feature_span(int32_t& r_start, int32_t& r_count) const {
     int32_t offset = 0;
     for (int64_t feature_index = 0; feature_index < features.size(); ++feature_index) {
-        const MMFeature* feature = Object::cast_to<MMFeature>(features[feature_index]);
-        if (!feature) {
+        const Ref<MMFeature> feature = features[feature_index];
+        if (feature.is_null()) {
             continue;
         }
         const int32_t dimension_count = static_cast<int32_t>(feature->get_dimension_count());
-        if (Object::cast_to<MMBoneDataFeature>(feature)) {
+        if (feature->provides_pose_data()) {
             r_start = offset;
             r_count = dimension_count;
             return true;
@@ -347,6 +347,16 @@ bool MMAnimationLibrary::get_bone_feature_span(int32_t& r_start, int32_t& r_coun
     r_start = 0;
     r_count = 0;
     return false;
+}
+
+Ref<MMFeature> MMAnimationLibrary::find_pose_feature() const {
+    for (int64_t feature_index = 0; feature_index < features.size(); ++feature_index) {
+        const Ref<MMFeature> feature = features[feature_index];
+        if (feature.is_valid() && feature->provides_pose_data()) {
+            return feature;
+        }
+    }
+    return Ref<MMFeature>();
 }
 
 int64_t MMAnimationLibrary::get_animation_pose_count(String p_animation_name) const {

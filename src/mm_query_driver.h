@@ -1,7 +1,7 @@
 #ifndef MM_QUERY_DRIVER_H
 #define MM_QUERY_DRIVER_H
 
-#include "features/mm_bone_data_feature.h"
+#include "features/mm_feature.h"
 #include "mm_animation_library.h"
 #include "mm_character.h"
 #include "mm_query.h"
@@ -79,10 +79,19 @@ public:
     // Fail-loud configuration resolution, exposed for the surface tests: one
     // message per missing reference, naming the piece. Empty when resolvable.
     static PackedStringArray configuration_issues(
-        MMCharacter* p_character, AnimationTree* p_tree, Skeleton3D* p_skeleton);
+        MMCharacter* p_character,
+        AnimationTree* p_tree,
+        Skeleton3D* p_skeleton,
+        const StringName& p_blend_node_name = StringName(),
+        const StringName& p_library_name = StringName());
 
     GETSET(MMCharacter*, character);
     GETSET(AnimationTree*, animation_tree);
+    // Scene-assigned resolution names (D1): the AnimationNode name inside the
+    // blend-tree graph and the AnimationTree library name. Empty by default;
+    // resolved once at ready, never per frame.
+    GETSET(StringName, blend_node_name);
+    GETSET(StringName, library_name);
     // Proxy mode (design D7): a skeleton and a tree with no CharacterBody3D.
     GETSET(Skeleton3D*, skeleton);
 
@@ -120,7 +129,7 @@ private:
     mm_driver::OffsetParams _offset_params;
     AnimationTree* _animation_tree = nullptr;
     AnimationNode* _motion_node = nullptr;
-    Ref<MMBoneDataFeature> _pose_feature;
+    Ref<MMFeature> _pose_feature;
     SkeletonState _proxy_pose;
     List<StringName> _mm_input_params;
     Transform3D _last_query_transform;

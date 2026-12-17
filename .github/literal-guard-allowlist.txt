@@ -1,0 +1,4 @@
+# Fork CI literal-guard allowlist (change `dehardcode-addon-names`, design D3).
+# One fork-relative path per line; blank lines and `#` comments are ignored.
+# Initially empty: no source file may contain a banned project-convention
+# scene-name literal. Keep entries rare and justified in the same commit.

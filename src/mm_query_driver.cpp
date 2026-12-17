@@ -17,9 +17,6 @@ using namespace godot;
 
 namespace {
 
-const char* MOTION_MATCHING_NODE_NAME = "MotionMatching";
-const char* TREE_LIBRARY_NAME = "MotionMatching";
-
 // Pose-weight demotions and the windows that drive them (design D2; the single
 // source of the constants is the design table). The scales are double and the
 // arithmetic is double, exactly like GDScript's float64 multiply before the
@@ -83,13 +80,23 @@ void MMQueryDriver::_bind_methods() {
 
     ClassDB::bind_static_method(
         "MMQueryDriver",
-        D_METHOD("configuration_issues", "character", "animation_tree", "skeleton"),
-        &MMQueryDriver::configuration_issues);
+        D_METHOD(
+            "configuration_issues",
+            "character",
+            "animation_tree",
+            "skeleton",
+            "blend_node_name",
+            "library_name"),
+        &MMQueryDriver::configuration_issues,
+        DEFVAL(StringName()),
+        DEFVAL(StringName()));
 
     ADD_GROUP("Configuration", "");
     BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::OBJECT, character, PROPERTY_HINT_NODE_TYPE, "MMCharacter");
     BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::OBJECT, animation_tree, PROPERTY_HINT_NODE_TYPE, "AnimationTree");
     BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::OBJECT, skeleton, PROPERTY_HINT_NODE_TYPE, "Skeleton3D");
+    BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::STRING_NAME, blend_node_name, PROPERTY_HINT_NONE, "");
+    BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::STRING_NAME, library_name, PROPERTY_HINT_NONE, "");
 
     ADD_GROUP("Diagnostics", "");
     BINDER_PROPERTY_PARAMS(MMQueryDriver, Variant::BOOL, record_query_snapshot);
@@ -118,7 +125,11 @@ void MMQueryDriver::_on_exit_tree() {
 }
 
 PackedStringArray MMQueryDriver::configuration_issues(
-    MMCharacter* p_character, AnimationTree* p_tree, Skeleton3D* p_skeleton) {
+    MMCharacter* p_character,
+    AnimationTree* p_tree,
+    Skeleton3D* p_skeleton,
+    const StringName& p_blend_node_name,
+    const StringName& p_library_name) {
     PackedStringArray issues;
     AnimationTree* tree = p_tree;
     if (p_character != nullptr && tree == nullptr) {
@@ -139,41 +150,50 @@ PackedStringArray MMQueryDriver::configuration_issues(
     if (p_character != nullptr && p_character->get_animation_tree() != tree) {
         issues.append("animation_tree must be the AnimationTree assigned on the character");
     }
-    AnimationNode* motion = _find_named_node(tree->get_tree_root().ptr(), StringName(MOTION_MATCHING_NODE_NAME));
-    if (motion == nullptr) {
-        issues.append(
-            "the AnimationTree has no node named 'MotionMatching' (the installed addon build does not "
-            "match this driver)");
-    } else if (!motion->has_method("set_phase_continuity")) {
-        issues.append("the 'MotionMatching' node has no phase-continuity surface (rebuild the addon)");
-    } else if (!motion->has_method("set_playback_scale")) {
-        issues.append("the 'MotionMatching' node has no playback-scale surface (rebuild the addon)");
-    }
-    const Ref<MMAnimationLibrary> library =
-        tree->get_animation_library(StringName(TREE_LIBRARY_NAME));
-    if (library.is_null()) {
-        issues.append("the AnimationTree has no animation library named 'MotionMatching'");
-        return issues;
-    }
-    bool has_pose = false;
-    for (int index = 0; index < library->get_features().size(); ++index) {
-        Ref<MMFeature> feature = library->get_features()[index];
-        if (Object::cast_to<MMBoneDataFeature>(feature.ptr()) != nullptr) {
-            has_pose = true;
-            break;
+    if (p_blend_node_name.is_empty()) {
+        issues.append("'blend_node_name' is unassigned (the AnimationNode name inside the blend tree)");
+    } else {
+        AnimationNode* motion = _find_named_node(tree->get_tree_root().ptr(), p_blend_node_name);
+        if (motion == nullptr) {
+            issues.append(vformat(
+                "the AnimationTree has no node named '%s' (the installed addon build does not "
+                "match this driver)",
+                p_blend_node_name));
+        } else if (!motion->has_method("set_phase_continuity")) {
+            issues.append(vformat(
+                "the '%s' node has no phase-continuity surface (rebuild the addon)",
+                p_blend_node_name));
+        } else if (!motion->has_method("set_playback_scale")) {
+            issues.append(vformat(
+                "the '%s' node has no playback-scale surface (rebuild the addon)",
+                p_blend_node_name));
         }
     }
-    if (!has_pose) {
-        issues.append("the 'MotionMatching' library has no MMBoneDataFeature (pose) feature");
+    if (p_library_name.is_empty()) {
+        issues.append("'library_name' is unassigned (the AnimationTree library name)");
+        return issues;
+    }
+    const Ref<MMAnimationLibrary> library = tree->get_animation_library(p_library_name);
+    if (library.is_null()) {
+        issues.append(vformat("the AnimationTree has no animation library named '%s'", p_library_name));
+        return issues;
+    }
+    if (library->find_pose_feature().is_null()) {
+        issues.append(vformat("the '%s' library has no pose-data feature (MMFeature capability)", p_library_name));
         return issues;
     }
     if (String(library->get("resource_path")).is_empty()) {
-        issues.append("the 'MotionMatching' library has no resource_path; the baked pose weight is unknown");
+        issues.append(vformat(
+            "the '%s' library has no resource_path; the baked pose weight is unknown",
+            p_library_name));
     }
     return issues;
 }
 
 void MMQueryDriver::_resolve_configuration() {
+    _configured = false;
+    _motion_node = nullptr;
+    _pose_feature.unref();
     if (Engine::get_singleton()->is_editor_hint()) {
         return;
     }
@@ -190,7 +210,8 @@ void MMQueryDriver::_resolve_configuration() {
         ERR_PRINT("MMQueryDriver: 'animation_tree' is unassigned and the character has none");
         return;
     }
-    const PackedStringArray issues = configuration_issues(character, animation_tree, skeleton);
+    const PackedStringArray issues =
+        configuration_issues(character, animation_tree, skeleton, blend_node_name, library_name);
     if (!issues.is_empty()) {
         for (int index = 0; index < issues.size(); ++index) {
             ERR_PRINT(vformat("MMQueryDriver: %s", issues[index]));
@@ -198,15 +219,9 @@ void MMQueryDriver::_resolve_configuration() {
         return;
     }
 
-    _motion_node = _find_named_node(animation_tree->get_tree_root().ptr(), StringName(MOTION_MATCHING_NODE_NAME));
-    const Ref<MMAnimationLibrary> library = animation_tree->get_animation_library(StringName(TREE_LIBRARY_NAME));
-    for (int index = 0; index < library->get_features().size(); ++index) {
-        Ref<MMBoneDataFeature> candidate = library->get_features()[index];
-        if (candidate.is_valid()) {
-            _pose_feature = candidate;
-            break;
-        }
-    }
+    _motion_node = _find_named_node(animation_tree->get_tree_root().ptr(), blend_node_name);
+    const Ref<MMAnimationLibrary> library = animation_tree->get_animation_library(library_name);
+    _pose_feature = library->find_pose_feature();
 
     // The baseline weight is the one baked on disk, never the live shared
     // resource: a previous scene's deferred free can make the next _ready() run
@@ -219,25 +234,20 @@ void MMQueryDriver::_resolve_configuration() {
         const Ref<MMAnimationLibrary> disk_library = Object::cast_to<MMAnimationLibrary>(disk.ptr());
         if (disk_library.is_null()) {
             ERR_PRINT(vformat(
-                "MMQueryDriver: cannot load the baked 'MotionMatching' library from '%s' (uncached) for "
+                "MMQueryDriver: cannot load the baked '%s' library from '%s' (uncached) for "
                 "the pose-weight baseline",
+                library_name,
                 resource_path));
             return;
         }
-        bool found_pose = false;
-        const TypedArray<MMFeature> features = disk_library->get_features();
-        for (int index = 0; index < features.size(); ++index) {
-            const Ref<MMBoneDataFeature> disk_pose = features[index];
-            if (disk_pose.is_valid()) {
-                _baked_pose_weight = disk_pose->get_weight();
-                found_pose = true;
-                break;
-            }
-        }
-        if (!found_pose) {
-            ERR_PRINT("MMQueryDriver: the on-disk 'MotionMatching' library has no MMBoneDataFeature (pose) feature");
+        const Ref<MMFeature> disk_pose = disk_library->find_pose_feature();
+        if (disk_pose.is_null()) {
+            ERR_PRINT(vformat(
+                "MMQueryDriver: the on-disk '%s' library has no pose-data feature (MMFeature capability)",
+                library_name));
             return;
         }
+        _baked_pose_weight = disk_pose->get_weight();
         if (_baked_pose_weight <= 0.0f) {
             ERR_PRINT("MMQueryDriver: the on-disk baked pose weight is not positive; refusing to bias it");
             return;

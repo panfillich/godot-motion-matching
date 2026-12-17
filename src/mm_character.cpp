@@ -211,11 +211,18 @@ void MMCharacter::_refresh_animated_mask(const StringName& p_clip_name, int32_t 
     const String full_name = String(p_clip_name);
     const int slash = full_name.find("/");
     const String clip_key = slash >= 0 ? full_name.substr(slash + 1) : full_name;
-    const Ref<AnimationLibrary> library = animation_tree->get_animation_library(StringName("MotionMatching"));
-    if (library.is_null()) {
-        return;
+    Ref<Animation> animation;
+    const TypedArray<StringName> library_names = animation_tree->get_animation_library_list();
+    for (int32_t index = 0; index < library_names.size(); ++index) {
+        const Ref<AnimationLibrary> library = animation_tree->get_animation_library(library_names[index]);
+        if (library.is_null()) {
+            continue;
+        }
+        animation = library->get_animation(StringName(clip_key));
+        if (animation.is_valid()) {
+            break;
+        }
     }
-    const Ref<Animation> animation = library->get_animation(StringName(clip_key));
     if (animation.is_null()) {
         return;
     }
