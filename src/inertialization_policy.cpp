@@ -353,6 +353,27 @@ bool should_inertialize(double gap, double min_gap) {
     return gap >= min_gap;
 }
 
+double blend_time_for_gap(double base, double gap, double gap_base, double gap_max, double time_max) {
+    if (!finite_value(base) || base <= 0.0) {
+        return DEFAULT_BLEND_TIME;
+    }
+    if (!finite_value(gap) || gap < 0.0 ||
+        !finite_value(gap_base) || !finite_value(gap_max) || !finite_value(time_max)) {
+        return base;
+    }
+    if (gap_base < 0.0 || gap_max < 0.0 || time_max <= base || gap_max <= gap_base) {
+        return base;
+    }
+    if (gap <= gap_base) {
+        return base;
+    }
+    if (gap >= gap_max) {
+        return time_max;
+    }
+    const double t = (gap - gap_base) / (gap_max - gap_base);
+    return base + (time_max - base) * t;
+}
+
 void filter_point_reset(FilterPointState& state) {
     state.initialized = false;
     state.active = false;

@@ -74,6 +74,9 @@ public:
     // (pose assembly reads the raw mixer pose after the mixer applies).
     int64_t get_inertialization_serial() const { return _inertialization_serial; }
     bool is_last_transition_inertialized() const { return _last_transition_inertialized; }
+    // Read-only gap recorded at the latest accepted clip switch (negative
+    // when unavailable): the character's gap-adaptive duration reads it.
+    double get_last_transition_gap() const { return _last_transition_gap; }
 
     virtual PackedFloat32Array _process_animation_node(const PackedFloat64Array& p_playback_info, bool p_test_only);
     virtual Array _get_parameter_list() const override;
@@ -159,6 +162,7 @@ private:
     // whether that switch used the existing inertialization filter.
     int64_t _inertialization_serial{0};
     bool _last_transition_inertialized{false};
+    double _last_transition_gap{-1.0};
 };
 
 #endif // MM_ANIMATION_NODE_H

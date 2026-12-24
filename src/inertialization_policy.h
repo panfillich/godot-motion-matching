@@ -104,6 +104,14 @@ PoseSample apply_pose_offset(const PoseOffset& offset, double elapsed, const Pos
 // population threshold uses inertialization; lower/unknown gaps keep cross-fade.
 bool should_inertialize(double gap, double min_gap);
 
+// Gap-adaptive blend duration (dead-blending-transition-policy, design D2c):
+// varies only the inertialization window, never the seam rule. Returns `base`
+// when the gap or parameters are invalid or degenerate (gap < 0,
+// time_max <= base, gap_max <= gap_base, non-finite), `base` for
+// gap <= gap_base, `time_max` for gap >= gap_max, and linear interpolation
+// between. An invalid base falls back to DEFAULT_BLEND_TIME.
+double blend_time_for_gap(double base, double gap, double gap_base, double gap_max, double time_max);
+
 // Filter-point integration state (pose-pipeline-stage-order, design D3):
 // owns the per-bone record cache and active offset decay. Both the record and
 // the apply happen at this single filter point (post pose-space layers, pre

@@ -1,4 +1,4 @@
-﻿#include "mm_animation_node.h"
+#include "mm_animation_node.h"
 
 #include "transition_carry_policy.h"
 #include "editor/animation_tree_handler_plugin.h"
@@ -299,6 +299,10 @@ void MMAnimationNode::_start_transition(
         return;
     }
 
+    // Read-only gap of this accepted switch for gap-adaptive filter duration;
+    // the seam rule below and phase-carry resolution are unchanged.
+    _last_transition_gap = p_gap;
+
     // First match resets the lifecycle history rather than carrying a stale
     // clip from before the current animation existed.
     if (_current_animation_info.name.is_empty()) {
@@ -537,6 +541,10 @@ void MMAnimationNode::_bind_methods() {
     ClassDB::bind_method(D_METHOD("is_last_transition_inertialized"), &MMAnimationNode::is_last_transition_inertialized);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "inertialization_serial"), "", "get_inertialization_serial");
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "last_transition_inertialized"), "", "is_last_transition_inertialized");
+    // Read-only gap at the latest accepted switch (dead-blending-transition-policy):
+    // the character's gap-adaptive duration reads it; never persisted in query state.
+    ClassDB::bind_method(D_METHOD("get_last_transition_gap"), &MMAnimationNode::get_last_transition_gap);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "last_transition_gap"), "", "get_last_transition_gap");
 }
 
 Dictionary MMAnimationNode::get_debug_blend_state() const {

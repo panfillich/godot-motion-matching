@@ -52,6 +52,20 @@ MMAnimationNode* find_motion_matching_node(AnimationNode* p_root) {
     return nullptr;
 }
 
+// Property defaults are float (GETSET(float, ...)): widen them so the invalid
+// fallback is byte-identical to the valid explicit default value.
+double float_default(double value) {
+    return static_cast<double>(static_cast<float>(value));
+}
+
+double sanitized_positive(double value, double fallback) {
+    return (std::isfinite(value) && value > 0.0) ? value : fallback;
+}
+
+double sanitized_non_negative(double value, double fallback) {
+    return (std::isfinite(value) && value >= 0.0) ? value : fallback;
+}
+
 } // namespace
 
 MMCharacter::MMCharacter()
@@ -278,6 +292,11 @@ void MMCharacter::_ensure_filter_layout(int32_t p_bone_count) {
     _filter_state.cache.assign(count, mm_inertialization::PoseSample());
     _filter_state.previous.assign(count, mm_inertialization::PoseSample());
     _filter_state.offsets.assign(count, mm_inertialization::PoseOffset());
+    mm_dead_blending::dead_blend_reset(_dead_state);
+    _dead_state.dead_pose.assign(count, mm_inertialization::PoseSample());
+    _dead_state.last_output.assign(count, mm_inertialization::PoseSample());
+    _dead_state.prev_output.assign(count, mm_inertialization::PoseSample());
+    _dead_state.velocity.assign(count, mm_dead_blending::VelocitySample());
 }
 
 void MMCharacter::_apply_inertialization_pose() {
@@ -306,6 +325,22 @@ void MMCharacter::_apply_inertialization_pose() {
         inertialized = node->is_last_transition_inertialized();
         _refresh_animated_mask(node->get_current_animation_name(), bone_count);
     }
+    const double base_blend_time = sanitized_positive(
+        static_cast<double>(inertialization_blend_time),
+        float_default(mm_inertialization::DEFAULT_BLEND_TIME));
+    double blend_time = base_blend_time;
+    if (inertialization_gap_adaptive_enabled) {
+        const double gap = node != nullptr ? node->get_last_transition_gap() : -1.0;
+        const double gap_base = sanitized_non_negative(
+            static_cast<double>(inertialization_gap_base), float_default(9.9));
+        const double gap_max = sanitized_non_negative(
+            static_cast<double>(inertialization_gap_max), float_default(10.2));
+        const double time_max = sanitized_positive(
+            static_cast<double>(inertialization_blend_time_max),
+            float_default(mm_inertialization::DEFAULT_BLEND_TIME));
+        blend_time = mm_inertialization::blend_time_for_gap(base_blend_time, gap, gap_base, gap_max, time_max);
+    }
+    _last_effective_inertialization_blend_time = blend_time;
     const bool wrote = mm_inertialization::filter_point_step(
         _filter_state,
         serial,
@@ -313,7 +348,7 @@ void MMCharacter::_apply_inertialization_pose() {
         delta_time,
         _filter_target,
         _filter_mask,
-        mm_inertialization::DEFAULT_BLEND_TIME,
+        blend_time,
         _filter_output,
         _filter_written);
     if (!wrote) {
@@ -331,15 +366,103 @@ void MMCharacter::_apply_inertialization_pose() {
     }
 }
 
+// Opt-in pose-level dead blending at the same single filter point. Mirrors
+// `_apply_inertialization_pose`: the target pose is read from the post-layer
+// skeleton, the node's serial/seam flag drive the transition, masked bones
+// only are written back, and the capsule/root are never touched.
+void MMCharacter::_apply_dead_blending_pose() {
+    if (skeleton == nullptr) {
+        return;
+    }
+    const int32_t bone_count = skeleton->get_bone_count();
+    if (bone_count <= 0) {
+        return;
+    }
+    if (static_cast<int32_t>(_filter_target.size()) != bone_count) {
+        _ensure_filter_layout(bone_count);
+    }
+    double delta_time = static_cast<double>(get_physics_process_delta_time());
+    if (!(delta_time > 0.0) || !std::isfinite(delta_time)) {
+        delta_time = 1.0 / 60.0;
+    }
+    for (int32_t bone = 0; bone < bone_count; ++bone) {
+        _filter_target[static_cast<size_t>(bone)] = _read_local_pose(bone);
+    }
+    int64_t serial = _dead_state.last_serial;
+    bool triggered = false;
+    MMAnimationNode* node = _resolve_motion_matching_node();
+    if (node != nullptr) {
+        serial = node->get_inertialization_serial();
+        triggered = node->is_last_transition_inertialized();
+        _refresh_animated_mask(node->get_current_animation_name(), bone_count);
+    }
+    const double blend_time = sanitized_positive(
+        static_cast<double>(dead_blending_blend_time),
+        float_default(mm_dead_blending::DEFAULT_BLEND_TIME));
+    const double halflife = sanitized_positive(
+        static_cast<double>(dead_blending_velocity_decay_halflife),
+        float_default(mm_dead_blending::DEFAULT_VELOCITY_DECAY_HALFLIFE));
+    const double max_speed = sanitized_positive(
+        static_cast<double>(dead_blending_max_speed),
+        float_default(mm_dead_blending::DEFAULT_MAX_SPEED));
+    _last_effective_dead_blending_blend_time = blend_time;
+    _last_effective_dead_blending_velocity_decay_halflife = halflife;
+    _last_effective_dead_blending_max_speed = max_speed;
+    const bool wrote = mm_dead_blending::dead_blend_step(
+        _dead_state,
+        serial,
+        triggered,
+        delta_time,
+        _filter_target,
+        _filter_mask,
+        blend_time,
+        halflife,
+        max_speed,
+        _filter_output,
+        _filter_written);
+    if (!wrote) {
+        return;
+    }
+    for (int32_t bone = 0; bone < bone_count; ++bone) {
+        const size_t slot = static_cast<size_t>(bone);
+        if (slot >= _filter_written.size() || !_filter_written[slot]) {
+            continue;
+        }
+        if (!_filter_mask[slot]) {
+            continue;
+        }
+        _write_local_pose(bone, _filter_output[slot]);
+    }
+}
+
+Dictionary MMCharacter::get_debug_transition_filter_state() const {
+    Dictionary result;
+    result["last_filter"] = _last_filter_applied;
+    result["inertialization_active"] = _filter_state.active;
+    result["dead_blending_active"] = _dead_state.active;
+    result["effective_inertialization_blend_time"] = _last_effective_inertialization_blend_time;
+    result["effective_dead_blending_blend_time"] = _last_effective_dead_blending_blend_time;
+    result["effective_dead_blending_velocity_decay_halflife"] = _last_effective_dead_blending_velocity_decay_halflife;
+    result["effective_dead_blending_max_speed"] = _last_effective_dead_blending_max_speed;
+    return result;
+}
+
 // Sole `mixer_applied` subscriber (design D1): raw query snapshot first
-// (KI-043), then the pose-space layers, the inertialization filter (single
-// record+apply point), and the world-space constraint solvers. Stage order is
-// explicit here and never depends on connection order or process priority.
+// (KI-043), then the pose-space layers, the transition filter (opt-in dead
+// blending overrides inertialization; one single record+apply point), and the
+// world-space constraint solvers. Stage order is explicit here and never
+// depends on connection order or process priority.
 void MMCharacter::_on_mixer_applied() {
     _capture_raw_pose();
     emit_signal("pose_layer_stage_reached");
-    if (inertialization_enabled) {
+    if (dead_blending_enabled) {
+        _last_filter_applied = 2;
+        _apply_dead_blending_pose();
+    } else if (inertialization_enabled) {
+        _last_filter_applied = 1;
         _apply_inertialization_pose();
+    } else {
+        _last_filter_applied = 0;
     }
     emit_signal("pose_constraint_stage_reached");
 }
@@ -415,6 +538,8 @@ void MMCharacter::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_raw_pose_updates"), &MMCharacter::get_raw_pose_updates);
     ClassDB::bind_method(D_METHOD("get_last_root_motion_position"), &MMCharacter::get_last_root_motion_position);
     ClassDB::bind_method(D_METHOD("get_last_root_motion_rotation"), &MMCharacter::get_last_root_motion_rotation);
+    ClassDB::bind_method(
+        D_METHOD("get_debug_transition_filter_state"), &MMCharacter::get_debug_transition_filter_state);
 
     ADD_GROUP("Motion Matching", "");
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::OBJECT, skeleton, PROPERTY_HINT_NODE_TYPE, "Skeleton3D");
@@ -427,6 +552,15 @@ void MMCharacter::_bind_methods() {
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, skeleton_follow_body);
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, use_raw_pose_snapshot);
     BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, inertialization_enabled);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, inertialization_blend_time);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, inertialization_gap_adaptive_enabled);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, inertialization_gap_base);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, inertialization_gap_max);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, inertialization_blend_time_max);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::BOOL, dead_blending_enabled);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, dead_blending_blend_time);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, dead_blending_velocity_decay_halflife);
+    BINDER_PROPERTY_PARAMS(MMCharacter, Variant::FLOAT, dead_blending_max_speed);
 
     // Kept because the bake-time trajectory feature reads them
     // (MMTrajectoryFeature::setup_skeleton); they shape the query, they do not
@@ -480,6 +614,8 @@ void MMCharacter::_notification(int p_what) {
         }
         _motion_matching_node = nullptr;
         mm_inertialization::filter_point_reset(_filter_state);
+        mm_dead_blending::dead_blend_reset(_dead_state);
+        _last_filter_applied = 0;
         _animated_mask_valid = false;
     } break;
     case NOTIFICATION_READY: {

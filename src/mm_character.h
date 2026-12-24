@@ -2,6 +2,7 @@
 #define MM_CHARACTER_H
 
 #include "common.h"
+#include "dead_blending_policy.h"
 #include "inertialization_policy.h"
 #include "mm_bone_state.h"
 #include "mm_trajectory_point.h"
@@ -9,6 +10,7 @@
 #include <godot_cpp/classes/animation_tree.hpp>
 #include <godot_cpp/classes/character_body3d.hpp>
 #include <godot_cpp/classes/skeleton3d.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/variant.hpp>
 
@@ -53,6 +55,12 @@ public:
     int64_t get_raw_pose_updates() const { return _raw_pose_updates; }
     int64_t get_query_pose_updates() const { return _query_pose_updates; }
 
+    // Additive read-only filter-point diagnostics (dead-blending-transition-
+    // policy, design D2/D3): which transition filter ran last, each filter's
+    // active flag and the sanitized effective durations. Existing node debug
+    // keys are untouched.
+    Dictionary get_debug_transition_filter_state() const;
+
     // Samples bone world poses from a skeleton into `p_state` (no velocities:
     // the caller resets them). Shared by the character's own pose tracking and
     // the query driver's proxy mode, so a proxy reads the same bone values.
@@ -86,6 +94,20 @@ public:
     // Stage-order change A/B switch (design D4): false = exact pre-change pose
     // path (step-1 behavior-neutral gate), true = filter at the stage point.
     GETSET(bool, inertialization_enabled, true);
+    // Parameterized inertialization window (dead-blending-transition-policy,
+    // design D2): replaces the fixed 0.2 s default; gap-adaptive timing is
+    // opt-in and varies duration only.
+    GETSET(float, inertialization_blend_time, 0.2f);
+    GETSET(bool, inertialization_gap_adaptive_enabled, false);
+    GETSET(float, inertialization_gap_base, 9.9f);
+    GETSET(float, inertialization_gap_max, 10.2f);
+    GETSET(float, inertialization_blend_time_max, 0.2f);
+    // Opt-in pose-level dead blending at the same single filter point. Enabled,
+    // it replaces inertialization; all defaults preserve the published path.
+    GETSET(bool, dead_blending_enabled, false);
+    GETSET(float, dead_blending_blend_time, 0.2f);
+    GETSET(float, dead_blending_velocity_decay_halflife, 0.1f);
+    GETSET(float, dead_blending_max_speed, 10.0f);
 
 protected:
     static void _bind_methods();
@@ -108,6 +130,7 @@ private:
     // raw snapshot first (KI-043), pose-layer stage, filter, constraint stage.
     void _on_mixer_applied();
     void _apply_inertialization_pose();
+    void _apply_dead_blending_pose();
     void _ensure_filter_layout(int32_t p_bone_count);
     MMAnimationNode* _resolve_motion_matching_node();
     void _refresh_animated_mask(const StringName& p_clip_name, int32_t p_bone_count);
@@ -142,6 +165,12 @@ private:
     // buffers resized once per skeleton, no per-tick allocation.
     MMAnimationNode* _motion_matching_node{nullptr};
     mm_inertialization::FilterPointState _filter_state;
+    mm_dead_blending::DeadBlendState _dead_state;
+    int _last_filter_applied{0}; // 0 none, 1 inertialization, 2 dead blending.
+    double _last_effective_inertialization_blend_time{0.0};
+    double _last_effective_dead_blending_blend_time{0.0};
+    double _last_effective_dead_blending_velocity_decay_halflife{0.0};
+    double _last_effective_dead_blending_max_speed{0.0};
     std::vector<mm_inertialization::PoseSample> _filter_target;
     std::vector<mm_inertialization::PoseSample> _filter_output;
     std::vector<bool> _filter_mask;

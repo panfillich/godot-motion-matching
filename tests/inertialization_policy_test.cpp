@@ -284,3 +284,37 @@ TEST_CASE("inertialization: seam selector keeps low and unknown gaps on the cros
     CHECK(should_inertialize(8.27, 2.0));
     CHECK_FALSE(should_inertialize(std::nan(""), 2.0));
 }
+
+
+TEST_CASE("inertialization: gap-adaptive duration ramps between base and time_max") {
+    using namespace mm_inertialization;
+    const double base = 0.2;
+    const double time_max = 0.4;
+    const double gap_base = 9.9;
+    const double gap_max = 10.2;
+    CHECK(near(blend_time_for_gap(base, 9.0, gap_base, gap_max, time_max), base));
+    CHECK(near(blend_time_for_gap(base, gap_base, gap_base, gap_max, time_max), base));
+    CHECK(near(blend_time_for_gap(base, 10.0, gap_base, gap_max, time_max), 0.2 + 0.2 * (0.1 / 0.3)));
+    CHECK(near(blend_time_for_gap(base, 10.05, gap_base, gap_max, time_max), 0.3));
+    CHECK(near(blend_time_for_gap(base, gap_max, gap_base, gap_max, time_max), time_max));
+    CHECK(near(blend_time_for_gap(base, 12.0, gap_base, gap_max, time_max), time_max));
+    // Legacy defaults base == time_max == 0.2 are output-equal to the base.
+    CHECK(near(blend_time_for_gap(0.2, 10.05, 9.9, 10.2, 0.2), 0.2));
+    // Invalid or degenerate inputs fall back to the base duration.
+    CHECK(near(blend_time_for_gap(base, -1.0, gap_base, gap_max, time_max), base));
+    CHECK(near(blend_time_for_gap(base, std::nan(""), gap_base, gap_max, time_max), base));
+    CHECK(near(blend_time_for_gap(base, 10.05, 10.5, 10.2, time_max), base));
+    CHECK(near(blend_time_for_gap(base, 10.05, gap_base, gap_base, time_max), base));
+    CHECK(near(blend_time_for_gap(base, 10.05, gap_base, gap_max, 0.1), base));
+    CHECK(near(blend_time_for_gap(base, 10.05, gap_base, gap_max, base), base));
+    CHECK(near(blend_time_for_gap(base, 10.05, std::nan(""), gap_max, time_max), base));
+    CHECK(near(blend_time_for_gap(base, 10.05, -1.0, gap_max, time_max), base));
+    CHECK(near(blend_time_for_gap(base, 10.05, gap_base, INFINITY, time_max), base));
+    CHECK(near(blend_time_for_gap(base, 10.05, gap_base, gap_max, std::nan("")), base));
+    CHECK(near(blend_time_for_gap(std::nan(""), 10.05, gap_base, gap_max, time_max), DEFAULT_BLEND_TIME));
+    CHECK(near(blend_time_for_gap(0.0, 10.05, gap_base, gap_max, time_max), DEFAULT_BLEND_TIME));
+    // Duration semantics: never below the base and never above time_max.
+    CHECK(blend_time_for_gap(base, 10.0, gap_base, gap_max, time_max) >= base);
+    CHECK(blend_time_for_gap(base, 10.0, gap_base, gap_max, time_max) <= time_max);
+    CHECK(blend_time_for_gap(0.2, 12.0, 9.9, 10.2, 0.6) <= 0.6);
+}
