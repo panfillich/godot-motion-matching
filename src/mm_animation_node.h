@@ -5,10 +5,10 @@
 #include "mm_animation_library.h"
 #include "intent_delta.h"
 #include "selection_decision.h"
+#include "transition_carry_policy.h"
 
 #include <godot_cpp/classes/animation_node_extension.hpp>
 
-#include <queue>
 
 class MMAnimationNode : public AnimationNodeExtension {
     GDCLASS(MMAnimationNode, AnimationNodeExtension);
@@ -16,10 +16,11 @@ class MMAnimationNode : public AnimationNodeExtension {
 public:
     GETSET(StringName, library);
     GETSET(real_t, query_frequency, 2.0f)
+    // Compatibility readback only (transition-authority D3): no transition effect.
     GETSET(real_t, transition_halflife, 0.1f)
     GETSET(real_t, playback_scale, 1.0f)
     // Zero-intent phase continuity: when the same clip is re-matched at a far
-    // time, keep playing the current phase instead of cross-fading to it.
+    // time, keep playing the current phase instead of re-seeking to it.
     GETSET(bool, phase_continuity, false)
     // Class-change transition hysteresis (KI-018): a challenger of a different
     // movement class must beat the current class's last query cost by this margin
@@ -42,10 +43,13 @@ public:
     float get_take_commitment_seconds() const { return take_commitment_seconds; }
     void set_take_commitment_seconds(float p_value);
 
+    // Compatibility readback only (transition-authority D3): no transition effect.
     bool blending_enabled{true};
     bool get_blending_enabled() const;
 
     void set_blending_enabled(bool value);
+    // Clears the weightless phase-carry history (teleport/respawn reset).
+    void reset_phase_carry();
 
     // Diagnostics + phase source: the clip the mixer is actually showing and its
     // live playback time (the query time_match jitters and must not drive the
@@ -85,8 +89,6 @@ protected:
 private:
     static Dictionary _output_to_dict(const MMQueryOutput& output);
     bool _should_force_query(const MMQueryInput* p_input, double p_delta_time) const;
-    // Transitional role read through the library's load-time role cache.
-    bool _is_transitional_class(const Ref<MMAnimationLibrary>& p_library, const String& p_animation) const;
     // Steady intent velocity in the character/aim-local frame (trajectory tail).
     Vector3 _intent_local_velocity(const MMQueryInput* p_input) const;
     // True when the intent sector/tier started, stopped or changed between queries.
@@ -101,17 +103,18 @@ private:
         double delta = 0.0;
         bool seeked = false;
         bool is_external_seeking = false;
-        real_t weight = 0.0;
-        real_t blend_spring_speed = 0.0;
-        // Gap-adaptive fade length for this entry's transition (fork change (a));
-        // 0 falls back to the node-level `transition_halflife`.
-        real_t blend_halflife = 0.0;
+        int32_t role = mm_carry::ROLE_NONE;
     };
 
-    std::deque<AnimationInfo> _prev_animation_queue;
+    // Weightless phase-carry history owned by the presentation matcher
+    // (transition-authority, D1). Presentation-only state; never gameplay.
+    mm_carry::State _phase_carry;
+    bool _last_carry_active{false};
+    StringName _last_carry_from;
+    double _last_carry_time{0.0};
     AnimationInfo _current_animation_info;
 
-    void _start_transition(const StringName p_animation, float p_time, double p_gap, const Ref<MMAnimationLibrary>& p_library);
+    void _start_transition(const StringName p_animation, float p_time, double p_gap, int32_t p_role);
     // Wraps looping clips; clamps the others to their length.
     static void _wrap_time(AnimationInfo& p_info);
     // Distance between two times of a clip, the short way round for looping clips.
@@ -151,12 +154,9 @@ private:
     // Phase offset of the last returned (warped) time, so the query can compare
     // against the unwarped playback phase.
     double _last_warp_offset{0.0};
-    // Cumulative count of entries dropped by the hard queue cap (a guard, not a
-    // working mechanism). Exposed for the probe gate: zero on release/tap-storm.
-    int _cap_drops{0};
     // Inertialization seam selection state (fork, fix-ki018-pose-seam-blend):
     // the serial advances on every accepted clip switch; the flag records
-    // whether that switch used inertialization or the existing cross-fade.
+    // whether that switch used the existing inertialization filter.
     int64_t _inertialization_serial{0};
     bool _last_transition_inertialized{false};
 };

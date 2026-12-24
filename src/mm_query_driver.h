@@ -131,8 +131,6 @@ private:
     void _submit_query(const mm_driver::QueryResult& p_result);
     void _apply_pose_bias(bool p_idle_bias, bool p_phase_lock, bool p_handoff_bias, bool p_tier_change_bias);
     void _update_tier_change_bias(bool p_tier_changed, bool p_intent_moving, double p_step);
-    void _restore_transition_halflife();
-    void _arm_startup_pose_snap();
     void _update_offset(const mm_driver::QueryResult& p_result, double p_delta);
     void _apply_offset_to_skeleton();
     bool _is_transitional_clip(const String& p_clip) const;
@@ -167,11 +165,8 @@ private:
     double _tier_change_bias_time = 0.0;
     Vector3 _prev_intent_tail;
     bool _has_prev_intent_tail = false;
-    // Startup pose snap (transition_halflife 0 until the first match blended).
     float _baked_pose_weight = 0.0f;
-    double _configured_transition_halflife = 0.0;
-    bool _startup_snap_armed = false;
-    bool _startup_snap_restore = false;
+    bool _teleport_this_tick = false;
     bool _last_rest_class_constraint = false;
     bool _configured = false;
 };

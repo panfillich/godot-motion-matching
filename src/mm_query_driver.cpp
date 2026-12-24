@@ -338,7 +338,6 @@ void MMQueryDriver::_resolve_configuration() {
             "build does not match this driver");
         return;
     }
-    _arm_startup_pose_snap();
     _configured = true;
 }
 
@@ -417,15 +416,11 @@ void MMQueryDriver::submit_capsule_state(
     }
 }
 
-// The decision policy half: pose bias, phase hold/lock, tier-change window and
-// the startup-snap restore. Runs on the controller push (before the mixer),
-// which is the timing the deleted GDScript bridge used.
+// The decision policy half: pose bias, phase hold/lock and the tier-change
+// window. Runs on the controller push (before the mixer), which is the timing
+// the deleted GDScript bridge used.
 void MMQueryDriver::_apply_policy(const mm_driver::QueryResult& p_result) {
     const double step = 1.0 / _params.query_rate_hz;
-    // Restore happens on the submission AFTER the first query result (the
-    // two-step startup snap), never inside the result callback.
-    _restore_transition_halflife();
-
     if (p_result.idle_bias) {
         _idle_bias_time = std::fmin(_idle_bias_time + step, IDLE_BIAS_PHASE_HOLD_SECONDS);
     } else {
@@ -461,6 +456,7 @@ void MMQueryDriver::_submit_query(const mm_driver::QueryResult& p_result) {
     // lifts (design D1).
     query_input->rest_class_constraint = p_result.idle_bias;
     query_input->command_flip = _policy.command_flip();
+    query_input->reset_phase_carry = _teleport_this_tick;
     // The pose feature reads the raw mixer-output snapshot (KI-043), sampled by
     // the character before any presentation modifier writes the skeleton. Proxy
     // mode samples its own skeleton: no body and no modifiers exist there.
@@ -518,42 +514,9 @@ void MMQueryDriver::_update_tier_change_bias(bool p_tier_changed, bool p_intent_
     }
 }
 
-void MMQueryDriver::_arm_startup_pose_snap() {
-    if (_motion_node == nullptr) {
-        return;
-    }
-    const Variant value = _motion_node->get("transition_halflife");
-    if (value.get_type() != Variant::FLOAT) {
-        ERR_PRINT(
-            "MMQueryDriver: the motion-matching node has no 'transition_halflife' property; the "
-            "startup pose cannot be snapped");
-        return;
-    }
-    _configured_transition_halflife = value;
-    _motion_node->set("transition_halflife", 0.0);
-    _startup_snap_armed = true;
-}
-
-void MMQueryDriver::_restore_transition_halflife() {
-    if (!_startup_snap_restore) {
-        return;
-    }
-    _startup_snap_restore = false;
-    _startup_snap_armed = false;
-    if (_motion_node == nullptr) {
-        return;
-    }
-    _motion_node->set("transition_halflife", _configured_transition_halflife);
-}
-
 void MMQueryDriver::_on_query_result(const MMQueryOutput& p_output) {
     _matched_clip = p_output.animation_match;
     _matched_time = p_output.time_match;
-    // Keep the snap armed through the blend this first match starts; the
-    // configured value is restored on the next submission (two-step).
-    if (_startup_snap_armed) {
-        _startup_snap_restore = true;
-    }
 }
 
 bool MMQueryDriver::_is_transitional_clip(const String& p_clip) const {
@@ -573,6 +536,7 @@ void MMQueryDriver::_update_offset(const mm_driver::QueryResult& p_result, doubl
         root_delta_yaw = rotation.get_euler().y;
         teleport = _last_query_transform.origin.distance_to(p_result.capsule_position) > TELEPORT_DISTANCE;
     }
+    _teleport_this_tick = teleport;
     _offset.update(
         p_delta,
         root_delta,

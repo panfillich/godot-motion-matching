@@ -64,6 +64,9 @@ public:
     // sector threshold. Accumulated by the node and consumed by one query; it
     // never feeds gameplay or the capsule.
     bool command_flip = false;
+    // Teleport/respawn reset request (transition-authority, D1): clears the
+    // presentation matcher's carry history without touching gameplay state.
+    bool reset_phase_carry = false;
     std::function<void(const MMQueryOutput&)> on_query_result;
 
     bool is_valid() const {

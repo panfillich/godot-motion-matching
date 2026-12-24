@@ -1,10 +1,9 @@
-#include "mm_animation_node.h"
+﻿#include "mm_animation_node.h"
 
-#include "blend_policy.h"
+#include "transition_carry_policy.h"
 #include "editor/animation_tree_handler_plugin.h"
 #include "inertialization_policy.h"
 #include "intent_delta.h"
-#include "math/spring.hpp"
 #include "mm_query.h"
 #include "selection_decision.h"
 
@@ -20,34 +19,14 @@
 // is QUERY_TIME_ERROR away from the current time
 constexpr float QUERY_TIME_ERROR = 0.05;
 
-// Newest queued blend sources kept when a new transition starts. The prune below
-// removes entries the pose can no longer see; the cap is a guard against a
-// pathological transition storm, not a working mechanism (consolidation keeps the
-// queue at 2-4 entries in practice). Six is derived from the halflife: at
-// 0.15 s / 30 Hz a faded entry takes ~26 ticks to reach 0.02, and a tap every
-// 4 ticks produces ~6 transitions in that window.
-constexpr int MAX_PREVIOUS_ANIMATIONS = mm_blend::MAX_PREVIOUS_ANIMATIONS;
-
-// A queued entry below this weight is invisible to the pose; it is dropped and
-// its weight is handed to the current clip so the weights keep summing to 1.
-constexpr float BLEND_PRUNE_WEIGHT = mm_blend::BLEND_PRUNE_WEIGHT;
-
-// Fork change (a): gap-adaptive transition halflife. Small pose gaps keep the
-// configured base (0.15 s is green for sprint-entry switches); large gaps ramp
-// to the cap (0.2 is the fixed value that made D15 green, so it is the floor of
-// the cap). The gap thresholds are calibrated from the canonical-case gap log.
-constexpr double TRANSITION_GAP_BASE = 9.9;
-constexpr double TRANSITION_GAP_MAX = 10.2;
-constexpr double TRANSITION_HALFLIFE_MAX = 0.2;
-
 // Fork (fix-ki018-pose-seam-blend, task 2B.3): inertialization seam selection.
 // The population measurement (evidence/gap-histogram) shows the attributed and
 // green same-kind gap distributions overlap completely (median 2.97 vs 2.97,
 // ranges 2.08-8.27 vs 0.31-9.31): no positive gap threshold separates them, and
 // every measured switch is below the old 9.9 schedule window. The transition
-// mechanism is therefore uniform: every clip switch with an available gap takes
-// the published post-process inertialization offset decay (threshold 0.0); the
-// existing cross-fade remains untouched underneath for every seam. The 0.2 s
+// mechanism is therefore uniform: every clip switch with an available gap uses
+// the published post-process inertialization offset decay (threshold 0.0), the
+// sole pose-continuity filter on the weightless presentation path. The 0.2 s
 // blend window is the published default (inertialization_policy.h), not fitted.
 constexpr double INERTIALIZATION_MIN_GAP = 0.0;
 
@@ -79,7 +58,6 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     _current_animation_info.seeked = p_playback_info[4] > 0.5;
     _current_animation_info.is_external_seeking = p_playback_info[5] > 0.5;
     // Looping clips (walk / run cycles) keep cycling; only one-shot clips end and force a query.
-    // Otherwise every cycle ends in a cross-fade of the clip with itself.
     _wrap_time(_current_animation_info);
 
     const bool has_ended = !_current_animation_info.loop && _current_animation_info.time >= _current_animation_info.length;
@@ -91,6 +69,10 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     // flip. The next deciding executed query consumes it.
     if (query_input != nullptr) {
         _pending_command_flip = _pending_command_flip || query_input->command_flip;
+        if (query_input->reset_phase_carry) {
+            reset_phase_carry();
+            query_input->reset_phase_carry = false;
+        }
     }
 
     // We run queries periodically, or when the animation is about to end
@@ -250,7 +232,7 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
                 const int64_t query_size = query_output.query_vector.size();
                 if (animation_library->get_bone_feature_span(gap_start, gap_count) &&
                     query_size > 0 && query_size == query_output.matched_frame_data.size()) {
-                    gap = mm_blend::feature_gap(
+                    gap = mm_carry::feature_gap(
                         query_output.query_vector.ptr(),
                         query_output.matched_frame_data.ptr(),
                         static_cast<int>(query_size),
@@ -258,7 +240,11 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
                         gap_count);
                 }
             }
-            _start_transition(animation_match, time_match, gap, animation_library);
+            _start_transition(
+                animation_match,
+                time_match,
+                gap,
+                animation_library->role_at_pose(query_output.matched_pose_index));
         }
         _last_query_output = query_output;
         _class_change_dwell_count = 0;
@@ -266,7 +252,7 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
             _take_commitment_time = take_commitment_seconds;
         }
         // D3b (lifecycle transparency): every non-arming acceptance preserves
-        // the window's remaining time — the per-tick clock expires it after the
+        // the window's remaining time â€” the per-tick clock expires it after the
         // last flip-driven arm (neither cleared nor restarted).
         _deferred_command_flip = decision.deferred_command_flip;
         query_input->on_query_result(query_output);
@@ -274,18 +260,6 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
 
     _last_query_total_usec = static_cast<int64_t>(Time::get_singleton()->get_ticks_usec()) - total_start;
     return _update_current_animation(p_test_only);
-}
-
-// Transitional takes are not a steady moving class: the hysteresis only applies
-// after a steady class is established, so the first steady class can replace a
-// transitional one immediately (design D3). The role comes from the library's
-// load-time cache, never from the clip name.
-bool MMAnimationNode::_is_transitional_class(
-    const Ref<MMAnimationLibrary>& p_library, const String& p_animation) const {
-    if (p_library.is_null()) {
-        return true;
-    }
-    return p_library->is_transitional_animation(p_animation);
 }
 
 Vector3 MMAnimationNode::_intent_local_velocity(const MMQueryInput* p_input) const {
@@ -309,99 +283,68 @@ bool MMAnimationNode::_intent_changed(const MMQueryInput* p_input) const {
 }
 
 void MMAnimationNode::_start_transition(
-    const StringName p_animation, float p_time, double p_gap, const Ref<MMAnimationLibrary>& p_library) {
+    const StringName p_animation, float p_time, double p_gap, int32_t p_role) {
     AnimationTree* animation_tree = Object::cast_to<AnimationTree>(ObjectDB::get_instance(get_processing_animation_tree_instance_id()));
     Ref<Animation> anim = animation_tree->get_animation(p_animation);
     ERR_FAIL_COND_MSG(anim.is_null(), vformat("Animation not found: %s", p_animation));
 
-    // Fork change (a): the pose gap at this switch selects the fade length. At
-    // or below TRANSITION_GAP_BASE the configured base wins; larger gaps ramp to
-    // TRANSITION_HALFLIFE_MAX.
-    const double adapt_halflife = p_gap >= 0.0
-        ? mm_blend::transition_halflife_for_gap(
-              transition_halflife, p_gap, TRANSITION_GAP_BASE, TRANSITION_GAP_MAX, TRANSITION_HALFLIFE_MAX)
-        : static_cast<double>(transition_halflife);
-
-    // The playing clip owns its clock: the matcher selects the entry phase when
-    // the clip is entered and may never move it afterwards. A same-animation
-    // "phase correction" would re-seek the clip backwards a few frames on every
-    // query (30 Hz inside the idle cross-fade), which reads as a stuttering
-    // micro-freeze. Ignore it instead: the phase drift is a matcher-quality
-    // signal, not a playback command.
+    // The playing clip owns its clock: a same-animation "phase correction"
+    // would re-seek the clip backwards a few frames on every query, which reads
+    // as a stuttering micro-freeze.
+    // Ignore it instead: the phase drift is a matcher-quality signal, not a
+    // playback command, and a same-clip query is a no-op for carry and clock.
     const bool same_animation = !_current_animation_info.name.is_empty() &&
         p_animation == _current_animation_info.name;
-
-    // A clip can only be instanced once: the mixer keeps one weight per
-    // animation, and a duplicate's remainder is filled by the rest pose. If the
-    // incoming clip is still queued (an A->B->A switch, or a rapid intent
-    // toggle), drop that entry and carry its weight and phase into the incoming
-    // clip, so the pose neither pops nor stacks a duplicate.
-    real_t carried_weight = 0.f;
-    double carried_time = 0.0;
-    bool has_carried_time = false;
-    for (auto entry = _prev_animation_queue.begin(); entry != _prev_animation_queue.end();) {
-        if (entry->name == p_animation) {
-            if (!has_carried_time) {
-                carried_time = entry->time;
-                has_carried_time = true;
-            }
-            carried_weight += entry->weight;
-            entry = _prev_animation_queue.erase(entry);
-        } else {
-            ++entry;
-        }
-    }
-
     if (same_animation) {
-        // No clock move, no warp reset, no queue push.
-        _current_animation_info.weight = CLAMP(
-            _current_animation_info.weight + carried_weight, 0.f, 1.f);
         return;
     }
 
-    // Fork (fix-ki018-pose-seam-blend): the transition serial/flag tell the
-    // fork's pose assembly that a clip switch started. The existing cross-fade
-    // path below is unchanged for every seam (the published post-process
-    // inertialization offset decays the residual discontinuity at the final
-    // presented pose; the startup transition with an empty current name is
-    // never inertialized and keeps the startup-snap path).
+    // First match resets the lifecycle history rather than carrying a stale
+    // clip from before the current animation existed.
+    if (_current_animation_info.name.is_empty()) {
+        mm_carry::reset(_phase_carry);
+        _last_carry_active = false;
+        _last_carry_from = StringName();
+        _last_carry_time = 0.0;
+    } else {
+        mm_carry::Entry outgoing;
+        outgoing.animation = String(_current_animation_info.name).utf8().get_data();
+        // _wrap_time already made this the wrapped (looping) or end-clamped
+        // (one-shot) playback time for this tick.
+        outgoing.time = _current_animation_info.time;
+        outgoing.length = _current_animation_info.length;
+        outgoing.loops = _current_animation_info.loop;
+        outgoing.role = _current_animation_info.role;
+        mm_carry::record_outgoing(_phase_carry, outgoing);
+    }
+
+    // The existing published inertialization filter is the sole pose-continuity
+    // filter; the switch still serializes and flags it for the single filter
+    // point in MMCharacter. The first match is never inertialized.
     const bool inertialize = !_current_animation_info.name.is_empty() &&
         mm_inertialization::should_inertialize(p_gap, INERTIALIZATION_MIN_GAP);
 
-    if (!_current_animation_info.name.is_empty() && blending_enabled) {
-        _prev_animation_queue.push_front(_current_animation_info);
-    }
-
-    // Bounded blend: only the newest entries survive; the rest are dropped by
-    // weight in _update_current_animation, which hands their weight to the
-    // current clip so the weights keep summing to 1.
-    while (static_cast<int>(_prev_animation_queue.size()) > MAX_PREVIOUS_ANIMATIONS) {
-        _prev_animation_queue.pop_back();
-    }
-
-    // Single-phase consolidation: the incoming clip's weight was carried from the
-    // queued entry (`carried = w_old / (w_old + w_cur)` with `w_cur = 0`, so the
-    // merged entry is fully the phase that was already playing). The entry phase
-    // splits by class: rest/transitional takes keep the queued phase while the
-    // wrapped shortest delta is inside PHASE_CONSOLIDATE_MAX_FRAC of the clip
-    // length; steady locomotion always takes the matcher phase (its queued phase
-    // is stale). The result is wrapped into the clip range.
+    const bool loops = anim->get_loop_mode() == Animation::LOOP_LINEAR;
+    mm_carry::Entry incoming_query;
+    incoming_query.animation = String(p_animation).utf8().get_data();
+    incoming_query.time = p_time;
+    incoming_query.length = anim->get_length();
+    incoming_query.loops = loops;
+    incoming_query.role = p_role;
     double entry_time = p_time;
-    if (has_carried_time && carried_weight > SMALL_NUMBER) {
-        const double length = anim->get_length();
-        const bool loops = anim->get_loop_mode() == Animation::LOOP_LINEAR;
-        entry_time = mm_blend::consolidated_entry_time(
-            loops, length, carried_time, p_time, _is_transitional_class(p_library, p_animation));
-    }
+    const mm_carry::Entry* carry_source = nullptr;
+    const bool carry_used = mm_carry::resolve_entry(_phase_carry, incoming_query, entry_time, &carry_source);
+    _last_carry_active = carry_used;
+    _last_carry_from = carry_used && carry_source != nullptr
+        ? StringName(String(carry_source->animation.c_str()))
+        : StringName();
+    _last_carry_time = carry_used ? entry_time : 0.0;
 
     _current_animation_info.name = p_animation;
     _current_animation_info.length = anim->get_length();
-    _current_animation_info.loop = anim->get_loop_mode() == Animation::LOOP_LINEAR;
+    _current_animation_info.loop = loops;
     _current_animation_info.time = entry_time;
-    _current_animation_info.weight = blending_enabled
-        ? CLAMP(carried_weight, 0.f, 1.f)
-        : 1.f;
-    _current_animation_info.blend_halflife = static_cast<real_t>(adapt_halflife);
+    _current_animation_info.role = p_role;
     _last_warp_offset = 0.0;
     _inertialization_serial += 1;
     _last_transition_inertialized = inertialize;
@@ -430,123 +373,18 @@ PackedFloat32Array MMAnimationNode::_update_current_animation(bool p_test_only) 
     const bool will_end = !_current_animation_info.loop &&
         _current_animation_info.time + _current_animation_info.delta >= _current_animation_info.length;
 
-    const real_t current_halflife = _current_animation_info.blend_halflife > 0.f
-        ? _current_animation_info.blend_halflife
-        : transition_halflife;
-    Spring::_simple_spring_damper_exact(
-        _current_animation_info.weight,
-        _current_animation_info.blend_spring_speed,
-        1.,
-        current_halflife,
-        (real_t)_current_animation_info.delta);
-
-    for (AnimationInfo& prev_info : _prev_animation_queue) {
-        const real_t prev_halflife = prev_info.blend_halflife > 0.f
-            ? prev_info.blend_halflife
-            : transition_halflife;
-        Spring::_simple_spring_damper_exact(
-            prev_info.weight,
-            prev_info.blend_spring_speed,
-            0.f,
-            prev_halflife,
-            _current_animation_info.delta);
-    }
-
-    // The weight spring is underdamped, so a step can overshoot: clamp the
-    // incoming weight to [0, 1] and every queued weight to non-negative, so the
-    // residual handed to the queue (`1 - current`) is never negative and a faded
-    // clip can never be scaled below zero.
-    _current_animation_info.weight = CLAMP(_current_animation_info.weight, 0.f, 1.f);
-
-    // Normalized blend weights in the queue. Only entries the mixer can actually
-    // instance count: an empty animation name is skipped below, so it must not
-    // make the total look complete. With no valid previous pose the current clip
-    // must carry the full weight, because a partial weight lets the mixer fill
-    // the residual with the rest pose (a ~180 deg pelvis sweep at a transition).
-    float prev_blend_total = 0.f;
-    for (AnimationInfo& prev_info : _prev_animation_queue) {
-        prev_info.weight = MAX(prev_info.weight, 0.f);
-        if (!prev_info.name.is_empty()) {
-            prev_blend_total += prev_info.weight;
-        }
-    }
-
-    // "No valid previous pose" is a true absence of non-empty previous entries,
-    // not a non-positive total (which a negative spring overshoot used to fake).
-    const bool has_previous_pose = prev_blend_total > SMALL_NUMBER;
-    float inv_blend = 1.f - _current_animation_info.weight;
-    if (!has_previous_pose) {
-        _current_animation_info.weight = 1.f;
-        inv_blend = 0.f;
-    } else {
-        for (AnimationInfo& prev_info : _prev_animation_queue) {
-            prev_info.weight = MAX(prev_info.weight * inv_blend / prev_blend_total, 0.f);
-        }
-    }
-
-    // Post-normalisation prune: entries below the visible weight and any entry
-    // beyond the cap are dropped from the back (the oldest, most blended-out
-    // entries). Their weight is handed to the current clip, never to the
-    // normaliser, so the presented weights still sum to one and the pose shifts
-    // towards the target instead of towards unrelated clips.
-    float dropped_weight = 0.f;
-    while (!_prev_animation_queue.empty()) {
-        const mm_blend::PruneStep step = mm_blend::next_prune(
-            static_cast<int>(_prev_animation_queue.size()),
-            _prev_animation_queue.back().weight,
-            MAX_PREVIOUS_ANIMATIONS,
-            BLEND_PRUNE_WEIGHT);
-        if (!step.drop) {
-            break;
-        }
-        if (step.cap_drop) {
-            _cap_drops += 1;
-        }
-        dropped_weight += _prev_animation_queue.back().weight;
-        _prev_animation_queue.pop_back();
-    }
-    if (dropped_weight > 0.f) {
-        _current_animation_info.weight = CLAMP(
-            _current_animation_info.weight + dropped_weight, 0.f, 1.f);
-    }
-
-    // Invariant: the presented weights sum to one, so the mixer never fills the
-    // remainder with the rest pose. One threshold (1e-2) with the probe gate.
-    float prev_total_after_prune = 0.f;
-    for (const AnimationInfo& prev_info : _prev_animation_queue) {
-        prev_total_after_prune += prev_info.weight;
-    }
-    const float weight_sum = _current_animation_info.weight + prev_total_after_prune;
-    if (Math::abs(weight_sum - 1.f) > 1e-2f) {
-        WARN_PRINT_ONCE(vformat("MMAnimationNode: blend weights sum to %f, expected 1.", weight_sum));
-    }
-
-    if (!p_test_only) {
-        for (AnimationInfo& prev_info : _prev_animation_queue) {
-            // Defensive: an empty name means no animation was ever selected; the
-            // mixer cannot instance it (animation.is_null() at make_animation_instance).
-            if (prev_info.name.is_empty()) {
-                continue;
-            }
-            blend_animation(
-                prev_info.name,
-                prev_info.time,
-                prev_info.delta,
-                prev_info.seeked,
-                prev_info.is_external_seeking,
-                prev_info.weight);
-        }
-        // First-frame guard: before the first valid query starts a transition,
-        // _current_animation_info.name is empty and must not be blended.
-        if (!_current_animation_info.name.is_empty()) {
-            blend_animation(
-                _current_animation_info.name,
-                _current_animation_info.time,
-                _current_animation_info.delta,
-                _current_animation_info.seeked,
-                _current_animation_info.is_external_seeking,
-                _current_animation_info.weight);
-        }
+    // Weightless presentation: the current clip is always presented at weight
+    // 1. No previous clip, queue or blend weight exists on the production path;
+    // pose continuity at a switch is owned solely by the inertialization
+    // filter in MMCharacter.
+    if (!p_test_only && !_current_animation_info.name.is_empty()) {
+        blend_animation(
+            _current_animation_info.name,
+            _current_animation_info.time,
+            _current_animation_info.delta,
+            _current_animation_info.seeked,
+            _current_animation_info.is_external_seeking,
+            1.0f);
     }
 
     PackedFloat32Array result;
@@ -624,12 +462,6 @@ void MMAnimationNode::set_take_commitment_seconds(float p_value) {
 }
 
 void MMAnimationNode::_validate_property(PropertyInfo& p_property) const {
-    if (p_property.name == StringName("transition_halflife")) {
-        if (!blending_enabled) {
-            p_property.usage = PROPERTY_USAGE_NO_EDITOR;
-        }
-    }
-
     if (p_property.name == StringName("library")) {
         AnimationTreeHandlerPlugin* plugin = AnimationTreeHandlerPlugin::get_singleton();
         if (!plugin) {
@@ -678,6 +510,7 @@ void MMAnimationNode::_bind_methods() {
     BINDER_PROPERTY_PARAMS(MMAnimationNode, Variant::INT, class_change_dwell);
     BINDER_PROPERTY_PARAMS(MMAnimationNode, Variant::FLOAT, transition_handoff_seconds);
     BINDER_PROPERTY_PARAMS(MMAnimationNode, Variant::FLOAT, take_commitment_seconds);
+    ClassDB::bind_method(D_METHOD("reset_phase_carry"), &MMAnimationNode::reset_phase_carry);
     ClassDB::bind_method(D_METHOD("get_current_animation_name"), &MMAnimationNode::get_current_animation_name);
     ClassDB::bind_method(D_METHOD("get_current_animation_time"), &MMAnimationNode::get_current_animation_time);
     ClassDB::bind_method(D_METHOD("get_debug_blend_state"), &MMAnimationNode::get_debug_blend_state);
@@ -707,20 +540,29 @@ void MMAnimationNode::_bind_methods() {
 }
 
 Dictionary MMAnimationNode::get_debug_blend_state() const {
+    // Stable legacy schema (transition-authority, D3): the queue is retired, so
+    // these keys are explicit documented stubs and cannot assert a live queue.
     Dictionary result;
     result["name"] = _current_animation_info.name;
-    result["weight"] = _current_animation_info.weight;
-    result["queue_size"] = static_cast<int>(_prev_animation_queue.size());
-    float prev_total = 0.0f;
-    Array prev_names;
-    for (const AnimationInfo& prev_info : _prev_animation_queue) {
-        prev_total += prev_info.weight;
-        prev_names.append(prev_info.name);
+    result["weight"] = 1.0f;
+    result["queue_size"] = 0;
+    result["prev_total"] = 0.0f;
+    result["prev_names"] = Array();
+    result["sum_weights"] = 1.0f;
+    result["cap_drops"] = 0;
+
+    // Additive weightless phase-carry readback: active/from/time describe the
+    // entry phase resolved by the latest switch; entries/names are the bounded
+    // history (newest outgoing entry first).
+    result["phase_carry_active"] = _last_carry_active;
+    result["phase_carry_from"] = _last_carry_from;
+    result["phase_carry_time"] = _last_carry_time;
+    Array names;
+    for (const mm_carry::Entry& entry : _phase_carry.entries) {
+        names.append(StringName(String(entry.animation.c_str())));
     }
-    result["prev_total"] = prev_total;
-    result["prev_names"] = prev_names;
-    result["sum_weights"] = _current_animation_info.weight + prev_total;
-    result["cap_drops"] = _cap_drops;
+    result["phase_carry_entries"] = static_cast<int>(_phase_carry.entries.size());
+    result["phase_carry_names"] = names;
     return result;
 }
 
@@ -749,6 +591,16 @@ bool MMAnimationNode::get_blending_enabled() const {
 }
 
 void MMAnimationNode::set_blending_enabled(bool value) {
+    // Compatibility no-op (transition-authority, D3): stored readback only;
+    // the weighted blend queue is retired and never returns.
     blending_enabled = value;
     notify_property_list_changed();
 }
+
+void MMAnimationNode::reset_phase_carry() {
+    mm_carry::reset(_phase_carry);
+    _last_carry_active = false;
+    _last_carry_from = StringName();
+    _last_carry_time = 0.0;
+}
+

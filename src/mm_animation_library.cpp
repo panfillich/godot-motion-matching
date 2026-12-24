@@ -120,6 +120,18 @@ int32_t MMAnimationLibrary::animation_class_id_at_pose(int32_t p_pose_index) con
     return _cache_class_ids[static_cast<size_t>(animation_index)];
 }
 
+int32_t MMAnimationLibrary::role_at_pose(int32_t p_pose_index) const {
+    _ensure_animation_cache();
+    if (p_pose_index < 0 || p_pose_index >= db_anim_index.size()) {
+        return 0;
+    }
+    const int32_t animation_index = db_anim_index[p_pose_index];
+    if (animation_index < 0 || static_cast<size_t>(animation_index) >= _cache_roles.size()) {
+        return 0;
+    }
+    return static_cast<int32_t>(_cache_roles[static_cast<size_t>(animation_index)]);
+}
+
 bool MMAnimationLibrary::is_transitional_animation(const String& p_animation) const {
     // The query result carries the library prefix; resolve the clip name through
     // the load-time cache instead of deriving a role from the name.

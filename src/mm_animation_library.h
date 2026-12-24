@@ -52,6 +52,8 @@ public:
     // unchanged.
     int32_t animation_class_id(const String& p_animation) const;
     int32_t animation_class_id_at_pose(int32_t p_pose_index) const;
+    // Authored role id at a database pose; 0 (None) for an out-of-range index.
+    int32_t role_at_pose(int32_t p_pose_index) const;
     bool is_transitional_animation(const String& p_animation) const;
     bool is_transitional_at_pose(int32_t p_pose_index) const;
     bool is_steady_at_pose(int32_t p_pose_index) const;
