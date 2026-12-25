@@ -282,7 +282,11 @@ bool dead_blend_step(
 
     state.elapsed += dt;
     if (state.elapsed >= state.duration) {
-        // Expiry: emit the pure target and go inactive.
+        // Expiry boundary (documented contract, design D3): the last active
+        // tick before this one had alpha = smoothstep(1 - dt/T) < 1; this tick
+        // emits the pure target (written = false) and goes inactive. The
+        // discontinuity is bounded by ~3*(dt/T)^2 of the remaining offset at
+        // expiry (no quintic/C1 curve change in this prototype).
         state.active = false;
         for (size_t bone = 0; bone < count; ++bone) {
             const PoseSample pose = sanitize_pose(target[bone], state.last_output[bone]);
@@ -312,6 +316,9 @@ bool dead_blend_step(
             state.velocity[bone] = VelocitySample();
             continue;
         }
+        // Translation/scale only: no angular-velocity extrapolation in this
+        // prototype (design D3 limitation); the rotation dead pose is held
+        // and slerped toward the target below.
         for (int index = 0; index < 3; ++index) {
             dead.pos[index] += velocity.pos[index] * dt;
             dead.scale[index] += velocity.scale[index] * dt;

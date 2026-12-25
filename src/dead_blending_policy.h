@@ -21,8 +21,12 @@ constexpr double DEFAULT_BLEND_TIME = 0.2;
 constexpr double DEFAULT_VELOCITY_DECAY_HALFLIFE = 0.1;
 constexpr double DEFAULT_MAX_SPEED = 10.0;
 
-// Per-bone linear velocity for translation and scale. Rotation is not
-// extrapolated in this prototype (design D3 limitation).
+// Per-bone linear velocity for translation and scale. No angular-velocity
+// extrapolation is performed in this prototype (design D3 limitation): the
+// rotation dead pose is held and slerped toward the target, never advanced by
+// an angular velocity. Expiry boundary: the last active tick has
+// smoothstep(1 - dt/T) < 1, the next tick emits the pure target; the resulting
+// step is bounded by ~3*(dt/T)^2 of the remaining offset.
 struct VelocitySample {
     double pos[3] = { 0.0, 0.0, 0.0 };
     double scale[3] = { 0.0, 0.0, 0.0 };

@@ -131,6 +131,10 @@ private:
     void _on_mixer_applied();
     void _apply_inertialization_pose();
     void _apply_dead_blending_pose();
+    // Shared transition-filter frame (target capture, dt fallback, node
+    // resolution, masked write-back, effective debug values) used by both
+    // filter entry points; the filter math itself stays in the policy units.
+    void _apply_transition_filter(bool p_dead_blending);
     void _ensure_filter_layout(int32_t p_bone_count);
     MMAnimationNode* _resolve_motion_matching_node();
     void _refresh_animated_mask(const StringName& p_clip_name, int32_t p_bone_count);
@@ -167,10 +171,12 @@ private:
     mm_inertialization::FilterPointState _filter_state;
     mm_dead_blending::DeadBlendState _dead_state;
     int _last_filter_applied{0}; // 0 none, 1 inertialization, 2 dead blending.
-    double _last_effective_inertialization_blend_time{0.0};
-    double _last_effective_dead_blending_blend_time{0.0};
-    double _last_effective_dead_blending_velocity_decay_halflife{0.0};
-    double _last_effective_dead_blending_max_speed{0.0};
+    // -1.0 is the additive "this filter did not run in the current tick"
+    // sentinel; any value >= 0.0 is a real effective value.
+    double _last_effective_inertialization_blend_time{-1.0};
+    double _last_effective_dead_blending_blend_time{-1.0};
+    double _last_effective_dead_blending_velocity_decay_halflife{-1.0};
+    double _last_effective_dead_blending_max_speed{-1.0};
     std::vector<mm_inertialization::PoseSample> _filter_target;
     std::vector<mm_inertialization::PoseSample> _filter_output;
     std::vector<bool> _filter_mask;

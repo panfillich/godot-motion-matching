@@ -300,77 +300,23 @@ void MMCharacter::_ensure_filter_layout(int32_t p_bone_count) {
 }
 
 void MMCharacter::_apply_inertialization_pose() {
-    if (skeleton == nullptr) {
-        return;
-    }
-    const int32_t bone_count = skeleton->get_bone_count();
-    if (bone_count <= 0) {
-        return;
-    }
-    if (static_cast<int32_t>(_filter_target.size()) != bone_count) {
-        _ensure_filter_layout(bone_count);
-    }
-    double delta_time = static_cast<double>(get_physics_process_delta_time());
-    if (!(delta_time > 0.0) || !std::isfinite(delta_time)) {
-        delta_time = 1.0 / 60.0;
-    }
-    for (int32_t bone = 0; bone < bone_count; ++bone) {
-        _filter_target[static_cast<size_t>(bone)] = _read_local_pose(bone);
-    }
-    int64_t serial = _filter_state.last_serial;
-    bool inertialized = false;
-    MMAnimationNode* node = _resolve_motion_matching_node();
-    if (node != nullptr) {
-        serial = node->get_inertialization_serial();
-        inertialized = node->is_last_transition_inertialized();
-        _refresh_animated_mask(node->get_current_animation_name(), bone_count);
-    }
-    const double base_blend_time = sanitized_positive(
-        static_cast<double>(inertialization_blend_time),
-        float_default(mm_inertialization::DEFAULT_BLEND_TIME));
-    double blend_time = base_blend_time;
-    if (inertialization_gap_adaptive_enabled) {
-        const double gap = node != nullptr ? node->get_last_transition_gap() : -1.0;
-        const double gap_base = sanitized_non_negative(
-            static_cast<double>(inertialization_gap_base), float_default(9.9));
-        const double gap_max = sanitized_non_negative(
-            static_cast<double>(inertialization_gap_max), float_default(10.2));
-        const double time_max = sanitized_positive(
-            static_cast<double>(inertialization_blend_time_max),
-            float_default(mm_inertialization::DEFAULT_BLEND_TIME));
-        blend_time = mm_inertialization::blend_time_for_gap(base_blend_time, gap, gap_base, gap_max, time_max);
-    }
-    _last_effective_inertialization_blend_time = blend_time;
-    const bool wrote = mm_inertialization::filter_point_step(
-        _filter_state,
-        serial,
-        inertialized,
-        delta_time,
-        _filter_target,
-        _filter_mask,
-        blend_time,
-        _filter_output,
-        _filter_written);
-    if (!wrote) {
-        return;
-    }
-    for (int32_t bone = 0; bone < bone_count; ++bone) {
-        const size_t slot = static_cast<size_t>(bone);
-        if (slot >= _filter_written.size() || !_filter_written[slot]) {
-            continue;
-        }
-        if (!_filter_mask[slot]) {
-            continue;
-        }
-        _write_local_pose(bone, _filter_output[slot]);
-    }
+    _apply_transition_filter(false);
 }
 
-// Opt-in pose-level dead blending at the same single filter point. Mirrors
-// `_apply_inertialization_pose`: the target pose is read from the post-layer
-// skeleton, the node's serial/seam flag drive the transition, masked bones
-// only are written back, and the capsule/root are never touched.
+// Opt-in pose-level dead blending at the same single filter point. The shared
+// transition-filter frame reads the target pose from the post-layer skeleton,
+// the node's serial/seam flag drive the transition, masked bones only are
+// written back, and the capsule/root are never touched.
 void MMCharacter::_apply_dead_blending_pose() {
+    _apply_transition_filter(true);
+}
+
+// Shared transition-filter frame for both filter entry points: layout, target
+// capture, dt fallback (1/60), node resolution/mask refresh, policy step and
+// masked write-back. Filter math and write conditions stay in the policy
+// units and are unchanged. The four effective debug fields carry -1.0 when
+// their filter did not run in this tick (the other filter, or none, ran).
+void MMCharacter::_apply_transition_filter(bool p_dead_blending) {
     if (skeleton == nullptr) {
         return;
     }
@@ -388,7 +334,7 @@ void MMCharacter::_apply_dead_blending_pose() {
     for (int32_t bone = 0; bone < bone_count; ++bone) {
         _filter_target[static_cast<size_t>(bone)] = _read_local_pose(bone);
     }
-    int64_t serial = _dead_state.last_serial;
+    int64_t serial = p_dead_blending ? _dead_state.last_serial : _filter_state.last_serial;
     bool triggered = false;
     MMAnimationNode* node = _resolve_motion_matching_node();
     if (node != nullptr) {
@@ -396,30 +342,64 @@ void MMCharacter::_apply_dead_blending_pose() {
         triggered = node->is_last_transition_inertialized();
         _refresh_animated_mask(node->get_current_animation_name(), bone_count);
     }
-    const double blend_time = sanitized_positive(
-        static_cast<double>(dead_blending_blend_time),
-        float_default(mm_dead_blending::DEFAULT_BLEND_TIME));
-    const double halflife = sanitized_positive(
-        static_cast<double>(dead_blending_velocity_decay_halflife),
-        float_default(mm_dead_blending::DEFAULT_VELOCITY_DECAY_HALFLIFE));
-    const double max_speed = sanitized_positive(
-        static_cast<double>(dead_blending_max_speed),
-        float_default(mm_dead_blending::DEFAULT_MAX_SPEED));
-    _last_effective_dead_blending_blend_time = blend_time;
-    _last_effective_dead_blending_velocity_decay_halflife = halflife;
-    _last_effective_dead_blending_max_speed = max_speed;
-    const bool wrote = mm_dead_blending::dead_blend_step(
-        _dead_state,
-        serial,
-        triggered,
-        delta_time,
-        _filter_target,
-        _filter_mask,
-        blend_time,
-        halflife,
-        max_speed,
-        _filter_output,
-        _filter_written);
+    bool wrote = false;
+    if (p_dead_blending) {
+        const double blend_time = sanitized_positive(
+            static_cast<double>(dead_blending_blend_time),
+            float_default(mm_dead_blending::DEFAULT_BLEND_TIME));
+        const double halflife = sanitized_positive(
+            static_cast<double>(dead_blending_velocity_decay_halflife),
+            float_default(mm_dead_blending::DEFAULT_VELOCITY_DECAY_HALFLIFE));
+        const double max_speed = sanitized_positive(
+            static_cast<double>(dead_blending_max_speed),
+            float_default(mm_dead_blending::DEFAULT_MAX_SPEED));
+        _last_effective_dead_blending_blend_time = blend_time;
+        _last_effective_dead_blending_velocity_decay_halflife = halflife;
+        _last_effective_dead_blending_max_speed = max_speed;
+        _last_effective_inertialization_blend_time = -1.0;
+        wrote = mm_dead_blending::dead_blend_step(
+            _dead_state,
+            serial,
+            triggered,
+            delta_time,
+            _filter_target,
+            _filter_mask,
+            blend_time,
+            halflife,
+            max_speed,
+            _filter_output,
+            _filter_written);
+    } else {
+        const double base_blend_time = sanitized_positive(
+            static_cast<double>(inertialization_blend_time),
+            float_default(mm_inertialization::DEFAULT_BLEND_TIME));
+        double blend_time = base_blend_time;
+        if (inertialization_gap_adaptive_enabled) {
+            const double gap = node != nullptr ? node->get_last_transition_gap() : -1.0;
+            const double gap_base = sanitized_non_negative(
+                static_cast<double>(inertialization_gap_base), float_default(9.9));
+            const double gap_max = sanitized_non_negative(
+                static_cast<double>(inertialization_gap_max), float_default(10.2));
+            const double time_max = sanitized_positive(
+                static_cast<double>(inertialization_blend_time_max),
+                float_default(mm_inertialization::DEFAULT_BLEND_TIME));
+            blend_time = mm_inertialization::blend_time_for_gap(base_blend_time, gap, gap_base, gap_max, time_max);
+        }
+        _last_effective_inertialization_blend_time = blend_time;
+        _last_effective_dead_blending_blend_time = -1.0;
+        _last_effective_dead_blending_velocity_decay_halflife = -1.0;
+        _last_effective_dead_blending_max_speed = -1.0;
+        wrote = mm_inertialization::filter_point_step(
+            _filter_state,
+            serial,
+            triggered,
+            delta_time,
+            _filter_target,
+            _filter_mask,
+            blend_time,
+            _filter_output,
+            _filter_written);
+    }
     if (!wrote) {
         return;
     }
