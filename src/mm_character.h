@@ -135,6 +135,7 @@ private:
     // resolution, masked write-back, effective debug values) used by both
     // filter entry points; the filter math itself stays in the policy units.
     void _apply_transition_filter(bool p_dead_blending);
+    void _mark_transition_filter_not_run();
     void _ensure_filter_layout(int32_t p_bone_count);
     MMAnimationNode* _resolve_motion_matching_node();
     void _refresh_animated_mask(const StringName& p_clip_name, int32_t p_bone_count);

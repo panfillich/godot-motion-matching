@@ -427,6 +427,15 @@ Dictionary MMCharacter::get_debug_transition_filter_state() const {
     return result;
 }
 
+// Every effective debug value is -1.0 until its filter actually runs in this
+// tick (the other filter, none, or an early return without a skeleton/bones).
+void MMCharacter::_mark_transition_filter_not_run() {
+    _last_effective_inertialization_blend_time = -1.0;
+    _last_effective_dead_blending_blend_time = -1.0;
+    _last_effective_dead_blending_velocity_decay_halflife = -1.0;
+    _last_effective_dead_blending_max_speed = -1.0;
+}
+
 // Sole `mixer_applied` subscriber (design D1): raw query snapshot first
 // (KI-043), then the pose-space layers, the transition filter (opt-in dead
 // blending overrides inertialization; one single record+apply point), and the
@@ -435,6 +444,7 @@ Dictionary MMCharacter::get_debug_transition_filter_state() const {
 void MMCharacter::_on_mixer_applied() {
     _capture_raw_pose();
     emit_signal("pose_layer_stage_reached");
+    _mark_transition_filter_not_run();
     if (dead_blending_enabled) {
         _last_filter_applied = 2;
         _apply_dead_blending_pose();
