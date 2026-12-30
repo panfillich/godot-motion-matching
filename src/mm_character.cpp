@@ -3,6 +3,7 @@
 #include "math/spring.hpp"
 #include "mm_animation_library.h"
 #include "mm_animation_node.h"
+#include "raw_pose_normalization.h"
 
 #include <godot_cpp/classes/animation.hpp>
 #include <godot_cpp/classes/animation_library.hpp>
@@ -64,6 +65,123 @@ double sanitized_positive(double value, double fallback) {
 
 double sanitized_non_negative(double value, double fallback) {
     return (std::isfinite(value) && value >= 0.0) ? value : fallback;
+}
+
+bool vector3_finite(const Vector3& p_value) {
+    return std::isfinite(p_value.x) && std::isfinite(p_value.y) && std::isfinite(p_value.z);
+}
+
+bool quaternion_finite_nonzero(const Quaternion& p_rot) {
+    const double x = p_rot.x;
+    const double y = p_rot.y;
+    const double z = p_rot.z;
+    const double w = p_rot.w;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(w)) {
+        return false;
+    }
+    const double norm_sq = x * x + y * y + z * z + w * w;
+    return std::isfinite(norm_sq) && norm_sq > 0.0;
+}
+
+// Builds the raw snapshot's global poses from the mixer-authored LOCAL poses
+// (change fix-raw-pose-root-offset-leak, design D1 as reworked after the C2
+// block and the oracle investigation). The mixer writes every clip's local
+// pos/rot tracks for all 93 bones; the root's tracks are consumed as root
+// motion (so the root BONE is never written by the mixer) and no clip carries
+// SCALE_3D tracks (so leg-bone LOCAL SCALE persists from the foot lock's
+// event-correction basis residue, KI_0068). The snapshot is therefore recomputed
+// as a global FK parents-first from the local pos/rot only: the root local pose
+// is replaced by `get_bone_rest(root)` and the rest/unit scale is used (no
+// local scale operand). The live skeleton is never mutated (`set_bone_pose_*` /
+// `force_update_all_bone_transforms` are never called here), no
+// `get_bone_global_pose` is read, there is no per-tick allocation, and nothing
+// depends on the filter path (the `inert_off` arm skips it). Root index is the
+// existing `_root_bone_idx` (resolved from the tree's root-motion track),
+// falling back to the first parentless bone when unresolved. Pass 1 validates
+// the whole input (parent chain parents-first, root parentless, finite
+// pos/rot with a non-degenerate quaternion) so a poisoned tick is a true no-op
+// (KI-036, the caller keeps its previous snapshot).
+void build_raw_snapshot_from_locals(Skeleton3D* p_skeleton, int32_t p_root_bone_idx, SkeletonState& p_state) {
+    const int32_t bone_count = static_cast<int32_t>(p_state.bone_states.size());
+    if (p_skeleton == nullptr || bone_count <= 0) {
+        return;
+    }
+    int32_t root = p_root_bone_idx;
+    if (root < 0 || root >= bone_count) {
+        root = -1;
+        for (int32_t bone = 0; bone < bone_count; ++bone) {
+            if (p_skeleton->get_bone_parent(bone) < 0) {
+                root = bone;
+                break;
+            }
+        }
+    }
+    if (root < 0) {
+        return;
+    }
+    const Transform3D rest = p_skeleton->get_bone_rest(root);
+    const Vector3 rest_pos = rest.origin;
+    const Quaternion rest_rot = rest.basis.get_rotation_quaternion();
+    if (!vector3_finite(rest_pos) || !quaternion_finite_nonzero(rest_rot)) {
+        return;
+    }
+    for (int32_t bone = 0; bone < bone_count; ++bone) {
+        const int32_t parent = p_skeleton->get_bone_parent(bone);
+        if (bone == root) {
+            if (parent >= 0) {
+                return;
+            }
+        } else if (parent < 0 || parent >= bone) {
+            return;
+        }
+        if (!vector3_finite(p_skeleton->get_bone_pose_position(bone)) ||
+            !quaternion_finite_nonzero(p_skeleton->get_bone_pose_rotation(bone))) {
+            return;
+        }
+    }
+    const double rest_root_pos[3] = { rest_pos.x, rest_pos.y, rest_pos.z };
+    const double rest_root_rot[4] = { rest_rot.x, rest_rot.y, rest_rot.z, rest_rot.w };
+    double root_pos[3];
+    double root_rot[4];
+    if (!mm_raw_pose::root_global_pose(rest_root_pos, rest_root_rot, root_pos, root_rot)) {
+        return;
+    }
+    BoneState& root_state = p_state.bone_states[static_cast<size_t>(root)];
+    root_state.pos = Vector3(static_cast<real_t>(root_pos[0]), static_cast<real_t>(root_pos[1]), static_cast<real_t>(root_pos[2]));
+    root_state.rot = Quaternion(
+        static_cast<real_t>(root_rot[0]), static_cast<real_t>(root_rot[1]), static_cast<real_t>(root_rot[2]), static_cast<real_t>(root_rot[3]));
+    root_state.scl = Vector3(1.0, 1.0, 1.0);
+    root_state.vel = Vector3();
+    root_state.ang_vel = Vector3();
+    root_state.scl_vel = Vector3();
+    // Pass 2: parents-first (validated above: every parent index is smaller
+    // than its child's), so the parent's global pose is already in the state.
+    for (int32_t bone = 0; bone < bone_count; ++bone) {
+        if (bone == root) {
+            continue;
+        }
+        const int32_t parent = p_skeleton->get_bone_parent(bone);
+        const BoneState& parent_state = p_state.bone_states[static_cast<size_t>(parent)];
+        const double parent_pos[3] = { parent_state.pos.x, parent_state.pos.y, parent_state.pos.z };
+        const double parent_rot[4] = { parent_state.rot.x, parent_state.rot.y, parent_state.rot.z, parent_state.rot.w };
+        const Vector3 local_pos = p_skeleton->get_bone_pose_position(bone);
+        const Quaternion local_rot = p_skeleton->get_bone_pose_rotation(bone);
+        const double local_pos_d[3] = { local_pos.x, local_pos.y, local_pos.z };
+        const double local_rot_d[4] = { local_rot.x, local_rot.y, local_rot.z, local_rot.w };
+        double out_pos[3];
+        double out_rot[4];
+        if (!mm_raw_pose::compose_child_global(parent_pos, parent_rot, local_pos_d, local_rot_d, out_pos, out_rot)) {
+            return;
+        }
+        BoneState& bone_state = p_state.bone_states[static_cast<size_t>(bone)];
+        bone_state.pos = Vector3(static_cast<real_t>(out_pos[0]), static_cast<real_t>(out_pos[1]), static_cast<real_t>(out_pos[2]));
+        bone_state.rot = Quaternion(
+            static_cast<real_t>(out_rot[0]), static_cast<real_t>(out_rot[1]), static_cast<real_t>(out_rot[2]), static_cast<real_t>(out_rot[3]));
+        bone_state.scl = Vector3(1.0, 1.0, 1.0);
+        bone_state.vel = Vector3();
+        bone_state.ang_vel = Vector3();
+        bone_state.scl_vel = Vector3();
+    }
 }
 
 } // namespace
@@ -128,7 +246,7 @@ void MMCharacter::_reset_skeleton_state() {
     _skeleton_state.reset_velocities();
     if (_raw_skeleton_state.bone_states.empty()) {
         _raw_skeleton_state = SkeletonState(skeleton);
-        _fill_current_skeleton_state(_raw_skeleton_state);
+        build_raw_snapshot_from_locals(skeleton, _root_bone_idx, _raw_skeleton_state);
         _raw_skeleton_state.reset_velocities();
     }
 }
@@ -145,7 +263,10 @@ void MMCharacter::_capture_raw_pose() {
     if (_raw_skeleton_state.bone_states.size() != (size_t)bone_count) {
         _raw_skeleton_state = SkeletonState(skeleton);
     }
-    _fill_current_skeleton_state(_raw_skeleton_state);
+    // Build the snapshot from the mixer-authored LOCAL poses (root at rest,
+    // rest scale) ONCE, before the ring copy: the ring copy carries the
+    // recomputed state (the live skeleton is untouched).
+    build_raw_snapshot_from_locals(skeleton, _root_bone_idx, _raw_skeleton_state);
     _raw_pose_updates++;
     _raw_history_head = (int32_t)(_raw_pose_updates % RAW_HISTORY_SIZE);
     SkeletonState& slot = _raw_history[(size_t)_raw_history_head];
@@ -631,7 +752,7 @@ void MMCharacter::_notification(int p_what) {
             _skeleton_state = SkeletonState(skeleton);
             _reset_skeleton_state();
             _raw_skeleton_state = SkeletonState(skeleton);
-            _fill_current_skeleton_state(_raw_skeleton_state);
+            build_raw_snapshot_from_locals(skeleton, _root_bone_idx, _raw_skeleton_state);
             _raw_skeleton_state.reset_velocities();
         }
 
