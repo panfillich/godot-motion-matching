@@ -11,6 +11,8 @@
 #include <godot_cpp/classes/animation.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
+#include <cmath>
+
 String MMAnimationLibrary::animation_class(const String& p_animation) {
     const int separator = p_animation.find("__");
     if (separator < 0) {
@@ -413,6 +415,290 @@ bool MMAnimationLibrary::get_bone_feature_span(int32_t& r_start, int32_t& r_coun
     r_start = 0;
     r_count = 0;
     return false;
+}
+
+// Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 1): builds the cached
+// lateral foot-order readback once per baked data set. Resolves the foot bone
+// indices from the shipped pose feature's bone_names, then ORs the pose orders
+// into the per-role-scope masks the query dispatch uses. O(total poses) once,
+// O(1) per query; nothing is serialized and the bake/schema stays untouched.
+void MMAnimationLibrary::_ensure_foot_order_cache() const {
+    const int64_t data_size = motion_data.size();
+    if (_foot_order_cache_ready && _foot_order_cache_data_size == data_size) {
+        return;
+    }
+    _foot_order_cache_ready = true;
+    _foot_order_cache_data_size = data_size;
+    _foot_order_feature.unref();
+    _foot_order_left_dim = -1;
+    _foot_order_right_dim = -1;
+    _foot_order_left_local = -1;
+    _foot_order_right_local = -1;
+    _foot_order_all_mask = 0;
+    _foot_order_steady_mask = 0;
+    _foot_order_rest_mask = 0;
+    if (data_size <= 0) {
+        return;
+    }
+    _ensure_animation_cache();
+    int32_t span_start = 0;
+    int32_t span_count = 0;
+    if (!get_bone_feature_span(span_start, span_count) || span_count <= 0) {
+        return;
+    }
+    const Ref<MMFeature> pose_feature = find_pose_feature();
+    if (pose_feature.is_null()) {
+        return;
+    }
+    MMBoneDataFeature* bone_feature = Object::cast_to<MMBoneDataFeature>(pose_feature.ptr());
+    if (bone_feature == nullptr) {
+        return;
+    }
+    const PackedStringArray names = bone_feature->get_bone_names();
+    int32_t left_bone = -1;
+    int32_t right_bone = -1;
+    int32_t left_matches = 0;
+    int32_t right_matches = 0;
+    for (int64_t bone_index = 0; bone_index < names.size(); ++bone_index) {
+        const String name = names[bone_index];
+        if (name == "foot_l") {
+            left_bone = static_cast<int32_t>(bone_index);
+            left_matches++;
+        } else if (name == "foot_r") {
+            right_bone = static_cast<int32_t>(bone_index);
+            right_matches++;
+        }
+    }
+    // The policy is humanoid-two-feet only and degrades to a no-op: an absent,
+    // duplicated or out-of-range pair leaves the cache unarmed (order decode
+    // false, masks zero) instead of reading a wrong bone entry.
+    if (left_matches != 1 || right_matches != 1) {
+        return;
+    }
+    const int32_t feature_dim_count = static_cast<int32_t>(pose_feature->get_dimension_count());
+    if (left_bone < 0 || right_bone < 0 || left_bone * 3 + 2 >= feature_dim_count ||
+        right_bone * 3 + 2 >= feature_dim_count || left_bone * 3 + 2 >= span_count ||
+        right_bone * 3 + 2 >= span_count) {
+        return;
+    }
+    const int32_t dim_count = static_cast<int32_t>(get_dim_count());
+    if (dim_count <= 0 || data_size % dim_count != 0) {
+        return;
+    }
+    const int32_t pose_count = static_cast<int32_t>(data_size / dim_count);
+    if (db_anim_index.size() < pose_count) {
+        return;
+    }
+    _foot_order_feature = pose_feature;
+    _foot_order_left_local = left_bone * 3;
+    _foot_order_right_local = right_bone * 3;
+    _foot_order_left_dim = span_start + _foot_order_left_local;
+    _foot_order_right_dim = span_start + _foot_order_right_local;
+    const int32_t left_dim = _foot_order_left_dim;
+    const int32_t right_dim = _foot_order_right_dim;
+    if (left_dim < 0 || right_dim < 0 || left_dim + 2 >= dim_count || right_dim + 2 >= dim_count) {
+        _foot_order_feature.unref();
+        _foot_order_left_local = -1;
+        _foot_order_right_local = -1;
+        return;
+    }
+    _pose_range_start.assign(_cache_names.size(), -1);
+    _pose_range_end.assign(_cache_names.size(), -1);
+    _pose_animation_order_mask.assign(_cache_names.size(), 0);
+    const float* data = data_size > 0 ? motion_data.ptr() : nullptr;
+    for (int32_t pose_index = 0; pose_index < pose_count; ++pose_index) {
+        const int32_t animation_index = db_anim_index[pose_index];
+        if (animation_index >= 0 &&
+            static_cast<size_t>(animation_index) < _pose_range_start.size()) {
+            if (_pose_range_start[static_cast<size_t>(animation_index)] < 0) {
+                _pose_range_start[static_cast<size_t>(animation_index)] = pose_index;
+            }
+            _pose_range_end[static_cast<size_t>(animation_index)] = pose_index + 1;
+        }
+        const float* pose_data = data + static_cast<int64_t>(pose_index) * dim_count;
+        const int32_t order = mm_selection::lateral_order(
+            pose_feature->denormalize_value(_foot_order_left_local, pose_data[left_dim]),
+            pose_feature->denormalize_value(_foot_order_right_local, pose_data[right_dim]));
+        if (order == 0) {
+            continue;
+        }
+        const int32_t bit = order > 0 ? 1 : 2;
+        _foot_order_all_mask |= bit;
+        if (animation_index < 0 || static_cast<size_t>(animation_index) >= _cache_roles.size()) {
+            continue;
+        }
+        _pose_animation_order_mask[static_cast<size_t>(animation_index)] |= bit;
+        const mm_selection::ClassRole role = _cache_roles[static_cast<size_t>(animation_index)];
+        if (role == mm_selection::ClassRole::Steady) {
+            _foot_order_steady_mask |= bit;
+        } else if (role == mm_selection::ClassRole::Rest) {
+            _foot_order_rest_mask |= bit;
+        }
+    }
+}
+
+bool MMAnimationLibrary::get_pose_foot_lateral(
+    int32_t p_pose_index, float& r_left_x, float& r_right_x) const {
+    _ensure_foot_order_cache();
+    if (_foot_order_feature.is_null() || _foot_order_left_local < 0 ||
+        _foot_order_right_local < 0) {
+        return false;
+    }
+    const int32_t dim_count = static_cast<int32_t>(get_dim_count());
+    if (dim_count <= 0 || p_pose_index < 0 ||
+        static_cast<int64_t>(p_pose_index + 1) * dim_count > motion_data.size()) {
+        return false;
+    }
+    const float* pose_data = motion_data.ptr() + static_cast<int64_t>(p_pose_index) * dim_count;
+    r_left_x = _foot_order_feature->denormalize_value(
+        _foot_order_left_local, pose_data[_foot_order_left_dim]);
+    r_right_x = _foot_order_feature->denormalize_value(
+        _foot_order_right_local, pose_data[_foot_order_right_dim]);
+    return true;
+}
+
+// F3 (fix-chaos-turn-leg-crossing): this is an over-approximation of the actual
+// query candidate set — the role-scoped order masks cover every pose in the
+// Rest/Steady/all scope rather than the query's exact kd-tree top-k. Safe for
+// deferral: a false positive only makes a deferral available and preserves the
+// D3 dwell progress across Keeps (no permanent hold — the acceptance resumes on
+// alignment or retime), and the mask is a superset so no real same-order phase
+// is missed.
+bool MMAnimationLibrary::has_order_in_candidate_set(
+    int32_t p_order, bool p_rest_constraint, bool p_exclude_transition_clips) const {
+    if (p_order == 0) {
+        return false;
+    }
+    _ensure_foot_order_cache();
+    const int32_t bit = p_order > 0 ? 1 : 2;
+    if (p_rest_constraint) {
+        return (_foot_order_rest_mask & bit) != 0;
+    }
+    if (p_exclude_transition_clips) {
+        return (_foot_order_steady_mask & bit) != 0;
+    }
+    return (_foot_order_all_mask & bit) != 0;
+}
+
+bool MMAnimationLibrary::animation_has_order(int32_t p_pose_index, int32_t p_order) const {
+    if (p_order == 0 || p_pose_index < 0 || p_pose_index >= db_anim_index.size()) {
+        return false;
+    }
+    _ensure_foot_order_cache();
+    if (_foot_order_feature.is_null()) {
+        return false;
+    }
+    const int32_t animation_index = db_anim_index[p_pose_index];
+    if (animation_index < 0 ||
+        static_cast<size_t>(animation_index) >= _pose_animation_order_mask.size()) {
+        return false;
+    }
+    const int32_t bit = p_order > 0 ? 1 : 2;
+    return (_pose_animation_order_mask[static_cast<size_t>(animation_index)] & bit) != 0;
+}
+
+int32_t MMAnimationLibrary::_foot_order_at_pose(int32_t p_pose_index) const {
+    float left_x = 0.0f;
+    float right_x = 0.0f;
+    if (!get_pose_foot_lateral(p_pose_index, left_x, right_x)) {
+        return 0;
+    }
+    return mm_selection::lateral_order(left_x, right_x);
+}
+
+bool MMAnimationLibrary::pose_order_stable(
+    int32_t p_pose_index, int32_t p_order, int32_t p_hold_poses) const {
+    if (p_order == 0 || p_hold_poses < 0 || p_pose_index < 0 ||
+        p_pose_index >= db_anim_index.size()) {
+        return false;
+    }
+    _ensure_foot_order_cache();
+    if (_foot_order_feature.is_null() || _foot_order_at_pose(p_pose_index) != p_order) {
+        return false;
+    }
+    const int32_t animation_index = db_anim_index[p_pose_index];
+    if (animation_index < 0 ||
+        static_cast<size_t>(animation_index) >= _pose_range_start.size() ||
+        static_cast<size_t>(animation_index) >= _pose_range_end.size()) {
+        return false;
+    }
+    const int32_t range_start = _pose_range_start[static_cast<size_t>(animation_index)];
+    const int32_t range_end = _pose_range_end[static_cast<size_t>(animation_index)];
+    const int32_t range_size = range_end - range_start;
+    if (range_start < 0 || range_size <= 0) {
+        return false;
+    }
+    const bool loops = static_cast<size_t>(animation_index) < _cache_looping.size() &&
+        _cache_looping[static_cast<size_t>(animation_index)];
+    for (int32_t step = 1; step <= p_hold_poses; ++step) {
+        int32_t pose_index = p_pose_index + step;
+        if (loops) {
+            if (pose_index >= range_end) {
+                pose_index = range_start + (pose_index - range_start) % range_size;
+            }
+        } else if (pose_index >= range_end) {
+            break; // clip ends: no further authored motion to invert inside the window
+        }
+        if (_foot_order_at_pose(pose_index) != p_order) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool MMAnimationLibrary::find_order_stable_time(
+    int32_t p_pose_index, int32_t p_order, int32_t p_hold_poses, float& r_time) const {
+    if (p_order == 0 || p_hold_poses < 0 || p_pose_index < 0 ||
+        p_pose_index >= db_anim_index.size()) {
+        return false;
+    }
+    _ensure_foot_order_cache();
+    if (_foot_order_feature.is_null()) {
+        return false;
+    }
+    const int32_t animation_index = db_anim_index[p_pose_index];
+    if (animation_index < 0 ||
+        static_cast<size_t>(animation_index) >= _pose_range_start.size() ||
+        static_cast<size_t>(animation_index) >= _pose_range_end.size() ||
+        static_cast<size_t>(animation_index) >= _cache_looping.size() ||
+        !_cache_looping[static_cast<size_t>(animation_index)]) {
+        // Re-timing is a looping-take lever only: a one-shot's phase is its own
+        // authored timeline and is not re-timed.
+        return false;
+    }
+    const int32_t range_start = _pose_range_start[static_cast<size_t>(animation_index)];
+    const int32_t range_end = _pose_range_end[static_cast<size_t>(animation_index)];
+    const int32_t range_size = range_end - range_start;
+    if (range_start < 0 || range_size <= 0 ||
+        static_cast<int64_t>(range_end) > db_time_index.size()) {
+        return false;
+    }
+    const double matched_time = db_time_index[p_pose_index];
+    const double sampling_rate = static_cast<double>(get_sampling_rate());
+    const double length = sampling_rate > 0.0 ? static_cast<double>(range_size) / sampling_rate : 0.0;
+    int32_t best_pose = -1;
+    double best_distance = 1.0e300;
+    for (int32_t pose_index = range_start; pose_index < range_end; ++pose_index) {
+        if (_foot_order_at_pose(pose_index) != p_order) {
+            continue;
+        }
+        if (!pose_order_stable(pose_index, p_order, p_hold_poses)) {
+            continue;
+        }
+        double distance = std::fabs(static_cast<double>(db_time_index[pose_index]) - matched_time);
+        if (length > 0.0 && distance > length * 0.5) {
+            distance = length - distance;
+        }
+        if (distance < best_distance) {
+            best_distance = distance;
+            best_pose = pose_index;
+        }
+    }
+    if (best_pose < 0) {
+        return false;
+    }
+    r_time = db_time_index[best_pose];
+    return true;
 }
 
 Ref<MMFeature> MMAnimationLibrary::find_pose_feature() const {

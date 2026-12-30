@@ -1,6 +1,30 @@
 #include "selection_decision.h"
 
+#include <cmath>
+
 namespace mm_selection {
+
+int lateral_order(float p_foot_l_x, float p_foot_r_x) {
+    if (!std::isfinite(p_foot_l_x) || !std::isfinite(p_foot_r_x)) {
+        return 0;
+    }
+    const float separation = p_foot_l_x - p_foot_r_x;
+    if (separation > 0.0f) {
+        return 1;
+    }
+    if (separation < 0.0f) {
+        return -1;
+    }
+    return 0;
+}
+
+bool lateral_order_opposed(
+    float p_current_left_x, float p_current_right_x,
+    float p_challenger_left_x, float p_challenger_right_x) {
+    const int current = lateral_order(p_current_left_x, p_current_right_x);
+    const int challenger = lateral_order(p_challenger_left_x, p_challenger_right_x);
+    return current != 0 && challenger != 0 && current != challenger;
+}
 
 DecisionResult decide(const DecisionInput& p_input) {
     DecisionResult result;
@@ -121,6 +145,26 @@ DecisionResult decide(const DecisionInput& p_input) {
         result.decision = Decision::Transition;
         if (result.reason == Reason::None) {
             result.reason = Reason::ClassChange;
+        }
+    }
+
+    // Fork (fix-chaos-turn-leg-crossing, design D3): order-alignment precedence.
+    // 1. OrderRetime   — accept NOW at the nearest order-stable same-order phase
+    //                    (phase-matched entry; preferred: no hold, no release jump).
+    // 2. OrderDeferral — fallback when retime cannot cover this transition
+    //                    (non-looping/one-shot take, no stable phase, zero-intent release).
+    // 3. Plain accept  — neither lever available; inertialization absorbs.
+    if (result.decision == Decision::Transition && p_input.has_current_class) {
+        const bool order_risk = p_input.order_opposed || p_input.order_target_inverts;
+        if (p_input.moving_intent && p_input.order_retime_available && order_risk) {
+            result.reason = Reason::OrderRetime;
+            result.retime_target_order = true;
+        } else if (p_input.order_opposed && p_input.order_deferral_available) {
+            result.decision = Decision::Keep;
+            result.reason = Reason::OrderDeferral;
+            result.arm_commitment = false;
+            result.deferred_command_flip = p_input.deferred_command_flip || p_input.command_flip;
+            return result;
         }
     }
 

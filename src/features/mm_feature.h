@@ -49,6 +49,10 @@ public:
 
     void normalize(float* p_data) const;
     void denormalize(float* p_data) const;
+    // Fork (fix-chaos-turn-leg-crossing): denormalized single dimension (the
+    // lateral foot-order readback decodes two pose-feature X dimensions without
+    // staging a whole pose vector). Mirrors denormalize() per mode.
+    float denormalize_value(int64_t p_dim_index, float p_value) const;
 
     GETSET(float, weight, 1.0f);
     GETSET(NormalizationMode, normalization_mode, Standard);

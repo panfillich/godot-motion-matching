@@ -146,6 +146,12 @@ private:
     double _take_commitment_time{0.0};
     bool _deferred_command_flip{false};
     bool _pending_command_flip{false};
+    // Fork (fix-chaos-turn-leg-crossing, design D3): cached bone indices for the
+    // current-pose lateral foot read (resolved once per rig; no per-query
+    // string lookup). -1 when the rig exposes no foot bones.
+    int32_t _current_foot_l_index{-1};
+    int32_t _current_foot_r_index{-1};
+    int32_t _current_foot_bone_count{-1};
     Vector3 _query_intent_velocity;
     bool _has_query_intent{false};
     // Seconds the current intent has stayed steady (reset on every intent

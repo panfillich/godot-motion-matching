@@ -41,6 +41,8 @@ enum class Reason {
     ZeroIntentStart,
     RestClassBypass,
     TakeCommitment,
+    OrderDeferral,
+    OrderRetime,
 };
 
 struct DecisionInput {
@@ -89,6 +91,22 @@ struct DecisionInput {
     bool incumbent_steady = false;
     bool challenger_steady = false;
     bool deferred_command_flip = false;
+    // Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 1): the accepted
+    // challenger's lateral foot order at the candidate target time opposes the
+    // incumbent pose's order. The node decodes both from the pose channels
+    // (current: the raw query pose; challenger: the baked bone feature); the
+    // gate stays pure.
+    bool order_opposed = false;
+    // A same-order candidate phase exists in the current query's candidate set,
+    // so deferring the accepted transition can resolve (never a permanent hold).
+    bool order_deferral_available = false;
+    // Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 2): the challenger
+    // target pose's lateral order matches the incumbent order now but inverts
+    // inside the stability window (it is about to cross the midline).
+    bool order_target_inverts = false;
+    // The matched take contains an order-stable same-order target phase the
+    // node can re-time the accepted transition to.
+    bool order_retime_available = false;
 };
 
 struct DecisionResult {
@@ -103,10 +121,24 @@ struct DecisionResult {
     // decisions while the intent is moving, cleared on consumption or any
     // accepted transition.
     bool deferred_command_flip = false;
+    // Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 2): the accepted
+    // transition must use the order-stable same-order target time the node
+    // resolves for the matched take.
+    bool retime_target_order = false;
 };
 
 // Pure function: same inputs, same result, no globals, no engine.
 DecisionResult decide(const DecisionInput& p_input);
+
+// Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 1): lateral foot
+// order from two foot X coordinates in one body-yaw frame. +1 when foot_l is on
+// the +X side of foot_r, -1 when the opposite, 0 when the feet coincide or a
+// coordinate is non-finite. No deadband constant.
+int lateral_order(float p_foot_l_x, float p_foot_r_x);
+// True when both lateral orders are defined and disagree.
+bool lateral_order_opposed(
+    float p_current_left_x, float p_current_right_x,
+    float p_challenger_left_x, float p_challenger_right_x);
 
 // KI-023 steady-hold handoff: the start handoff window. A one-shot transition
 // take (start/stop) is selectable only inside this window after the intent
@@ -126,6 +158,17 @@ constexpr float TRANSITION_CLIP_HANDOFF_SECONDS = 0.5f;
 // node setters, and the project authors both windows in
 // `scripts/tools/query_policy.gd`.
 constexpr float TAKE_COMMITMENT_SECONDS = 0.3f;
+
+// Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 2): the window the
+// accepted target pose's lateral foot order must hold after a switch. Not a new
+// gate threshold: it is the already-published default inertialization blend
+// duration on MMCharacter (0.2 s at the 60 Hz physics tick). This is one of
+// three copies of the same 0.2 s blend window that must stay in sync when the
+// blend is re-authored: (1) here (ORDER_STABLE_WINDOW_SECONDS), (2)
+// mm_inertialization::DEFAULT_BLEND_TIME in inertialization_policy.h (the
+// MMCharacter inertialization blend default), and (3) the pin suite's 12-tick
+// switch-window docstring in scripts/tests/integration/test_turn_leg_crossing.gd.
+constexpr float ORDER_STABLE_WINDOW_SECONDS = 0.2f;
 
 struct SteadyIntentInput {
     bool moving_intent = false;

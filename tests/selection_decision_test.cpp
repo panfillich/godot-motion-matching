@@ -9,6 +9,8 @@
 
 #include "selection_decision.h"
 
+#include <cmath>
+
 using namespace mm_selection;
 
 namespace {
@@ -1023,4 +1025,311 @@ TEST_CASE("the commitment inactive branch order is unchanged") {
     CHECK(third.dwell_count == 3);
     // R1 arm scoping: a cost-driven acceptance (no command flip) arms nothing.
     CHECK_FALSE(third.arm_commitment);
+}
+
+// --- Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 1) --------------
+// Order-preserving switch deferral: an accepted different-class transition
+// whose challenger target pose lateral foot order opposes the incumbent pose
+// order is deferred while a same-order candidate phase exists. The new inputs
+// default off, so every pre-existing vector above keeps its exact decision and
+// reason.
+
+TEST_CASE("OrderDeferral is the enum tail value") {
+    CHECK(static_cast<int>(Reason::OrderDeferral) ==
+        static_cast<int>(Reason::TakeCommitment) + 1);
+}
+
+TEST_CASE("lateral_order reports the sign of the foot X separation") {
+    CHECK(lateral_order(0.20f, -0.20f) == 1);
+    CHECK(lateral_order(-0.20f, 0.20f) == -1);
+    CHECK(lateral_order(0.0f, 0.0f) == 0);
+    CHECK(lateral_order(1.0f, 1.0f) == 0);
+    CHECK(lateral_order(NAN, -0.20f) == 0);
+}
+
+TEST_CASE("lateral_order_opposed is true only when both orders are defined and disagree") {
+    CHECK(lateral_order_opposed(0.20f, -0.20f, -0.10f, 0.30f));
+    CHECK(lateral_order_opposed(-0.20f, 0.20f, 0.10f, -0.30f));
+    CHECK_FALSE(lateral_order_opposed(0.20f, -0.20f, 0.10f, -0.30f));
+    CHECK_FALSE(lateral_order_opposed(-0.20f, 0.20f, -0.10f, 0.30f));
+    // Degenerate (zero separation) coordinates never count as opposed.
+    CHECK_FALSE(lateral_order_opposed(0.0f, 0.0f, -0.10f, 0.30f));
+    CHECK_FALSE(lateral_order_opposed(0.20f, -0.20f, 0.10f, 0.10f));
+}
+
+namespace {
+
+// An accepted command-flip-driven transition (dwell bypassed, no active hold)
+// — the decision the order policy must be able to defer.
+DecisionInput accepted_flip_input() {
+    DecisionInput input = committed_take_input();
+    input.commitment_active = false;
+    input.intent_changed = true;
+    input.command_flip = true;
+    input.deferred_command_flip = false;
+    input.dwell_required = 100;
+    return input;
+}
+
+} // namespace
+
+TEST_CASE("an order-opposed accepted transition is deferred while a same-order phase exists") {
+    DecisionInput input = accepted_flip_input();
+    input.order_opposed = true;
+    input.order_deferral_available = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::OrderDeferral);
+    CHECK(result.dwell_count == 0);
+    CHECK_FALSE(result.arm_commitment);
+    CHECK(result.deferred_command_flip); // the accepted flip stays latched
+}
+
+TEST_CASE("order deferral requires both the opposition and an available same-order phase") {
+    DecisionInput opposed_only = accepted_flip_input();
+    opposed_only.order_opposed = true;
+    opposed_only.order_deferral_available = false;
+    const DecisionResult undefarable = decide(opposed_only);
+    CHECK(undefarable.decision == Decision::Transition);
+    CHECK(undefarable.reason == Reason::IntentChangeBypass);
+    CHECK(undefarable.arm_commitment);
+
+    DecisionInput available_only = accepted_flip_input();
+    available_only.order_opposed = false;
+    available_only.order_deferral_available = true;
+    const DecisionResult aligned = decide(available_only);
+    CHECK(aligned.decision == Decision::Transition);
+    CHECK(aligned.reason == Reason::IntentChangeBypass);
+    CHECK(aligned.arm_commitment);
+}
+
+TEST_CASE("order deferral never converts a keep or a same-class correction") {
+    DecisionInput dwell = committed_take_input();
+    dwell.dwell_required = 100;
+    dwell.order_opposed = true;
+    dwell.order_deferral_available = true;
+    const DecisionResult kept = decide(dwell);
+    CHECK(kept.decision == Decision::Keep);
+    CHECK(kept.reason == Reason::HysteresisDwell);
+
+    DecisionInput correction = accepted_flip_input();
+    correction.is_same_class = true;
+    correction.is_same_animation = false;
+    correction.order_opposed = true;
+    correction.order_deferral_available = true;
+    const DecisionResult phased = decide(correction);
+    CHECK(phased.decision == Decision::PhaseCorrection);
+    CHECK(phased.reason == Reason::PhaseCorrection);
+}
+
+TEST_CASE("order deferral also holds a non-moving opposed transition") {
+    // A zero-intent release can blend across the midline when the incumbent is
+    // on its crossover excursion: deferring until the source's order matches
+    // the target order keeps release-to-idle going without a crossing.
+    DecisionInput input = accepted_flip_input();
+    input.moving_intent = false;
+    input.challenger_is_start = false;
+    input.command_flip = false;
+    input.intent_changed = true;
+    input.order_opposed = true;
+    input.order_deferral_available = true;
+    const DecisionResult result = decide(input);
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::OrderDeferral);
+    CHECK_FALSE(result.arm_commitment);
+    CHECK_FALSE(result.deferred_command_flip);
+}
+
+TEST_CASE("order policy never fires without an incumbent class") {
+    DecisionInput input = accepted_flip_input();
+    input.has_current_class = false;
+    input.order_opposed = true;
+    input.order_deferral_available = true;
+    input.order_target_inverts = true;
+    input.order_retime_available = true;
+    const DecisionResult result = decide(input);
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::ClassChange);
+    CHECK_FALSE(result.retime_target_order);
+}
+
+TEST_CASE("a deferred command-flip transition resumes with the latch once the order aligns") {
+    DecisionInput deferred = accepted_flip_input();
+    deferred.order_opposed = true;
+    deferred.order_deferral_available = true;
+    const DecisionResult held = decide(deferred);
+    CHECK(held.decision == Decision::Keep);
+    CHECK(held.reason == Reason::OrderDeferral);
+    CHECK(held.deferred_command_flip);
+
+    DecisionInput aligned = committed_take_input();
+    aligned.commitment_active = false;
+    aligned.intent_changed = false;
+    aligned.command_flip = false;
+    aligned.deferred_command_flip = held.deferred_command_flip;
+    aligned.dwell_required = 100;
+    aligned.dwell_count = 0;
+    const DecisionResult transition = decide(aligned);
+    CHECK(transition.decision == Decision::Transition);
+    CHECK(transition.reason == Reason::IntentChangeBypass);
+    CHECK(transition.arm_commitment);
+    CHECK_FALSE(transition.deferred_command_flip);
+}
+
+TEST_CASE("a cost-driven order deferral keeps the earned dwell and resumes on alignment") {
+    DecisionInput input = committed_take_input();
+    input.commitment_active = false;
+    input.dwell_required = 2;
+    input.dwell_count = 1;
+    input.order_opposed = true;
+    input.order_deferral_available = true;
+    const DecisionResult deferred = decide(input);
+    CHECK(deferred.decision == Decision::Keep);
+    CHECK(deferred.reason == Reason::OrderDeferral);
+    CHECK(deferred.dwell_count == 2); // the earned acceptance is preserved
+    CHECK_FALSE(deferred.arm_commitment);
+    CHECK_FALSE(deferred.deferred_command_flip);
+
+    input.order_opposed = false;
+    input.dwell_count = deferred.dwell_count;
+    const DecisionResult resumed = decide(input);
+    CHECK(resumed.decision == Decision::Transition);
+    CHECK(resumed.reason == Reason::HysteresisSatisfied);
+    CHECK(resumed.dwell_count == 3);
+    CHECK_FALSE(resumed.arm_commitment);
+}
+
+// --- Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 2) --------------
+// Order-matched target-time choice: when the accepted target pose's lateral
+// order is opposed or is about to invert inside the stability window, the
+// transition is re-timed to the matched take's order-stable same-order phase.
+
+TEST_CASE("OrderRetime is the enum tail value and the window is the published blend default") {
+    CHECK(static_cast<int>(Reason::OrderRetime) ==
+        static_cast<int>(Reason::OrderDeferral) + 1);
+    CHECK(ORDER_STABLE_WINDOW_SECONDS == doctest::Approx(0.2f));
+}
+
+TEST_CASE("an order-unstable accepted transition is re-timed when a stable same-order phase exists") {
+    DecisionInput input = accepted_flip_input();
+    input.order_target_inverts = true;
+    input.order_retime_available = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::OrderRetime);
+    CHECK(result.retime_target_order);
+    CHECK(result.arm_commitment); // the command-flip acceptance still arms
+    CHECK_FALSE(result.deferred_command_flip);
+}
+
+TEST_CASE("an opposed acceptance re-times when no deferral phase is available") {
+    DecisionInput input = accepted_flip_input();
+    input.order_opposed = true;
+    input.order_deferral_available = false;
+    input.order_retime_available = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::OrderRetime);
+    CHECK(result.retime_target_order);
+}
+
+// Retime precedence (fix-chaos-turn-leg-crossing, design D3 oracle ruling
+// 2026-12-31, candidate E): when both are available, retime resolves the same
+// opposed acceptance in place without a hold; deferral is the fallback only.
+TEST_CASE("order re-timing is preferred over deferral when both are available") {
+    DecisionInput input = accepted_flip_input();
+    input.order_opposed = true;
+    input.order_deferral_available = true;
+    input.order_retime_available = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Transition);
+    CHECK(result.reason == Reason::OrderRetime);
+    CHECK(result.retime_target_order);
+}
+
+TEST_CASE("order deferral remains the fallback when retime is unavailable") {
+    DecisionInput input = accepted_flip_input();
+    input.order_opposed = true;
+    input.order_deferral_available = true;
+    input.order_retime_available = false;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::OrderDeferral);
+    CHECK_FALSE(result.retime_target_order);
+}
+
+TEST_CASE("order deferral remains for a non-moving opposed transition with retime available") {
+    DecisionInput input = accepted_flip_input();
+    input.moving_intent = false;
+    input.challenger_is_start = false;
+    input.command_flip = false;
+    input.intent_changed = true;
+    input.order_opposed = true;
+    input.order_deferral_available = true;
+    input.order_retime_available = true;
+
+    const DecisionResult result = decide(input);
+
+    CHECK(result.decision == Decision::Keep);
+    CHECK(result.reason == Reason::OrderDeferral);
+    CHECK_FALSE(result.retime_target_order);
+}
+
+TEST_CASE("order re-timing requires both the need and an available stable phase") {
+    DecisionInput unstable_only = accepted_flip_input();
+    unstable_only.order_target_inverts = true;
+    unstable_only.order_retime_available = false;
+    const DecisionResult unchanged = decide(unstable_only);
+    CHECK(unchanged.decision == Decision::Transition);
+    CHECK(unchanged.reason == Reason::IntentChangeBypass);
+    CHECK_FALSE(unchanged.retime_target_order);
+
+    DecisionInput available_only = accepted_flip_input();
+    available_only.order_retime_available = true;
+    const DecisionResult not_needed = decide(available_only);
+    CHECK(not_needed.decision == Decision::Transition);
+    CHECK(not_needed.reason == Reason::IntentChangeBypass);
+    CHECK_FALSE(not_needed.retime_target_order);
+}
+
+TEST_CASE("order re-timing never converts a keep, a same-class correction or a non-moving transition") {
+    DecisionInput dwell = committed_take_input();
+    dwell.dwell_required = 100;
+    dwell.order_target_inverts = true;
+    dwell.order_retime_available = true;
+    const DecisionResult kept = decide(dwell);
+    CHECK(kept.decision == Decision::Keep);
+    CHECK(kept.reason == Reason::HysteresisDwell);
+    CHECK_FALSE(kept.retime_target_order);
+
+    DecisionInput correction = accepted_flip_input();
+    correction.is_same_class = true;
+    correction.order_target_inverts = true;
+    correction.order_retime_available = true;
+    const DecisionResult phased = decide(correction);
+    CHECK(phased.decision == Decision::PhaseCorrection);
+    CHECK(phased.reason == Reason::PhaseCorrection);
+    CHECK_FALSE(phased.retime_target_order);
+
+    DecisionInput still = accepted_flip_input();
+    still.moving_intent = false;
+    still.challenger_is_start = false;
+    still.command_flip = false;
+    still.intent_changed = true;
+    still.order_target_inverts = true;
+    still.order_retime_available = true;
+    const DecisionResult unmoved = decide(still);
+    CHECK(unmoved.decision == Decision::Transition);
+    CHECK(unmoved.reason == Reason::IntentChangeBypass);
+    CHECK_FALSE(unmoved.retime_target_order);
 }

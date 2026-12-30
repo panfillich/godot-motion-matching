@@ -42,6 +42,32 @@ void MMFeature::denormalize(float* p_data) const {
     }
 }
 
+float MMFeature::denormalize_value(int64_t p_dim_index, float p_value) const {
+    switch (normalization_mode) {
+    case MinMax: {
+        if (p_dim_index < 0 || p_dim_index >= static_cast<int64_t>(mins.size()) ||
+            p_dim_index >= static_cast<int64_t>(maxes.size())) {
+            return p_value;
+        }
+        const float delta = maxes[p_dim_index] - mins[p_dim_index];
+        if (abs(delta) < KINDA_SMALL_NUMBER) {
+            return p_value;
+        }
+        return (p_value * delta) + mins[p_dim_index];
+    }
+    case Raw:
+        return p_value;
+    case Standard:
+    default: {
+        if (p_dim_index < 0 || p_dim_index >= static_cast<int64_t>(means.size()) ||
+            p_dim_index >= static_cast<int64_t>(std_devs.size())) {
+            return p_value;
+        }
+        return (p_value * (std_devs[p_dim_index] + KINDA_SMALL_NUMBER)) + means[p_dim_index];
+    }
+    }
+}
+
 void MMFeature::_normalize_minmax(float* p_data) const {
     if (!p_data) {
         ERR_PRINT_ONCE("Invalid data provided in _normalize_minmax.");

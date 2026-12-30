@@ -33,6 +33,39 @@ public:
     // Fork change (a): [start, start+count) of the first MMBoneDataFeature in
     // the normalized feature vector; false when the library has none.
     bool get_bone_feature_span(int32_t& r_start, int32_t& r_count) const;
+    // Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 1): lateral foot
+    // coordinates (denormalized) of a database pose from the baked pose
+    // feature; false when the pose or the foot bone features are unavailable.
+    // `foot_l`/`foot_r` are resolved from the shipped bone_names once and cached.
+    bool get_pose_foot_lateral(int32_t p_pose_index, float& r_left_x, float& r_right_x) const;
+    // True when any pose in the active candidate set (same role scope as
+    // query(): Rest-only under rest_class_constraint, Steady-only under
+    // exclude_transition_clips, otherwise every pose) has lateral foot order
+    // `p_order` (+1/-1). O(1) after a one-time lazily built order mask.
+    // Over-approximation (fix-chaos-turn-leg-crossing, F3): the per-role order
+    // masks cover every pose in the role scope, not the exact kd-tree top-k the
+    // query returns, so this can report a same-order phase that the current
+    // candidate list would not have offered. That is safe for deferral (it only
+    // makes a deferral available and the D3 dwell is preserved across Keeps, so
+    // there is no permanent hold — the acceptance resumes once the order aligns
+    // or retime covers it); a false negative (a real same-order pose missed)
+    // cannot happen because the mask is a superset of the candidate scope.
+    bool has_order_in_candidate_set(
+        int32_t p_order, bool p_rest_constraint, bool p_exclude_transition_clips) const;
+    // True when the animation owning p_pose_index contains any pose with lateral
+    // foot order p_order (+1/-1). O(1) after the same foot-order cache.
+    bool animation_has_order(int32_t p_pose_index, int32_t p_order) const;
+    // Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 2): true when the
+    // lateral foot order at p_pose_index equals p_order and holds for the next
+    // p_hold_poses samples of the same animation (looping clips wrap; a
+    // non-looping clip that ends first counts as holding). False on any
+    // out-of-range input or when the foot-order cache is unarmed.
+    bool pose_order_stable(int32_t p_pose_index, int32_t p_order, int32_t p_hold_poses) const;
+    // Nearest looping-animation pose (smallest wrapped phase distance) whose
+    // lateral foot order is p_order and order-stable for p_hold_poses samples;
+    // false when the take has no such phase (or the cache is unarmed).
+    bool find_order_stable_time(
+        int32_t p_pose_index, int32_t p_order, int32_t p_hold_poses, float& r_time) const;
     // Capability query (D2): the first feature that provides pose data, or null.
     Ref<MMFeature> find_pose_feature() const;
     // Length of the part of p_animation that goes into the database (see end_margin).
@@ -99,6 +132,8 @@ protected:
 
 private:
     void _ensure_animation_cache() const;
+    void _ensure_foot_order_cache() const;
+    int32_t _foot_order_at_pose(int32_t p_pose_index) const;
     void _normalize_data(PackedFloat32Array& p_data, size_t p_dim_count) const;
     float _compute_feature_costs(int p_pose_index, const PackedFloat32Array& p_query, Dictionary* p_feature_costs) const;
 
@@ -127,4 +162,23 @@ private:
     mutable PackedFloat32Array _query_scratch;
     mutable std::vector<bool> _candidate_mask_scratch;
     mutable std::vector<float> _dimension_weights;
+    // Fork (fix-chaos-turn-leg-crossing, design D3): cached lateral foot-order
+    // readback (pose feature, foot X dimensions in the feature vector and the
+    // one-time per-scope order masks). Never serialized; no bake/schema change.
+    mutable bool _foot_order_cache_ready{false};
+    mutable int64_t _foot_order_cache_data_size{-1};
+    mutable Ref<MMFeature> _foot_order_feature;
+    mutable int32_t _foot_order_left_dim{-1};
+    mutable int32_t _foot_order_right_dim{-1};
+    mutable int32_t _foot_order_left_local{-1};
+    mutable int32_t _foot_order_right_local{-1};
+    mutable int32_t _foot_order_all_mask{0};
+    mutable int32_t _foot_order_steady_mask{0};
+    mutable int32_t _foot_order_rest_mask{0};
+    // Per-animation pose ranges aligned with the load-time animation index
+    // (built with the foot-order cache; -1 when empty).
+    mutable std::vector<int32_t> _pose_range_start;
+    mutable std::vector<int32_t> _pose_range_end;
+    // Per-animation lateral-order bitmask (bit 1 = +1, bit 2 = -1).
+    mutable std::vector<int32_t> _pose_animation_order_mask;
 };

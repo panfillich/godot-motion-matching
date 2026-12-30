@@ -15,6 +15,11 @@
 namespace mm_inertialization {
 
 // Published default transition duration (seconds); not tuned to regression cases.
+// Cross-reference: this 0.2 s blend window is mirrored by
+// mm_selection::ORDER_STABLE_WINDOW_SECONDS (selection_decision.h, change
+// fix-chaos-turn-leg-crossing design D3) and by the pin suite's 12-tick
+// switch-window docstring (scripts/tests/integration/test_turn_leg_crossing.gd);
+// keep all three in sync if the blend is re-authored.
 constexpr double DEFAULT_BLEND_TIME = 0.2;
 
 // Smallest magnitude treated as degenerate (axis/direction extraction guard).

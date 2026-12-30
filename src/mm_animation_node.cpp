@@ -211,6 +211,94 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     decision_input.dwell_count = _class_change_dwell_count;
     decision_input.dwell_required = class_change_dwell;
 
+    // Fork (fix-chaos-turn-leg-crossing, design D3 mechanism 1): lateral
+    // foot-order gate inputs. Current pose from the raw query pose snapshot
+    // (query_input->skeleton_state is the character's raw capture); challenger
+    // from the baked pose-feature slice at the matched pose. Never the live
+    // post-modifier skeleton; O(1) per executed query, no allocation.
+    //
+    // The two foot bone indices are resolved once by name (foot_l / foot_r)
+    // and cached as ints, so the execute path performs no string work and does
+    // not hard-bind to the shipped bone_names order. The policy only understands
+    // the humanoid two-foot pair: when the pair cannot be resolved uniquely or
+    // an index falls out of range, the inputs stay at their defaults
+    // (order_opposed / order_deferral_available false), so the gate behaves
+    // exactly as before instead of reading a wrong bone entry.
+    const int32_t foot_bone_count =
+        static_cast<int32_t>(query_input->skeleton_state.bone_states.size());
+    if (_current_foot_bone_count != foot_bone_count) {
+        _current_foot_bone_count = foot_bone_count;
+        _current_foot_l_index = -1;
+        _current_foot_r_index = -1;
+        if (foot_bone_count > 0) {
+            const int32_t left_index = static_cast<int32_t>(
+                query_input->skeleton_state.bone_name_to_index.get(StringName("foot_l"), -1));
+            const int32_t right_index = static_cast<int32_t>(
+                query_input->skeleton_state.bone_name_to_index.get(StringName("foot_r"), -1));
+            if (left_index >= 0 && left_index < foot_bone_count) {
+                _current_foot_l_index = left_index;
+            }
+            if (right_index >= 0 && right_index < foot_bone_count) {
+                _current_foot_r_index = right_index;
+            }
+        }
+    }
+    float order_retimed_time = 0.0f;
+    if (_current_foot_l_index >= 0 && _current_foot_r_index >= 0 &&
+        _current_foot_l_index < foot_bone_count && _current_foot_r_index < foot_bone_count) {
+        const float current_left_x = static_cast<float>(
+            query_input->skeleton_state.bone_states[static_cast<size_t>(_current_foot_l_index)].pos.x);
+        const float current_right_x = static_cast<float>(
+            query_input->skeleton_state.bone_states[static_cast<size_t>(_current_foot_r_index)].pos.x);
+        float challenger_left_x = 0.0f;
+        float challenger_right_x = 0.0f;
+        if (animation_library->get_pose_foot_lateral(
+                query_output.matched_pose_index, challenger_left_x, challenger_right_x)) {
+            decision_input.order_opposed = mm_selection::lateral_order_opposed(
+                current_left_x, current_right_x, challenger_left_x, challenger_right_x);
+            const int current_order = mm_selection::lateral_order(current_left_x, current_right_x);
+            const int challenger_order =
+                mm_selection::lateral_order(challenger_left_x, challenger_right_x);
+            if (current_order != 0) {
+                // Deferral resolves when the incumbent reaches the challenger's
+                // order (the source's normal-order phase) or the query's
+                // candidate set holds a same-order phase; a non-looping source
+                // that will never reach it cannot resolve, so no hold.
+                bool incumbent_reaches_challenger_order = false;
+                if (challenger_order != 0 && _last_query_output.matched_pose_index >= 0) {
+                    incumbent_reaches_challenger_order = animation_library->animation_has_order(
+                        _last_query_output.matched_pose_index, challenger_order);
+                }
+                const bool candidate_has_current_order =
+                    animation_library->has_order_in_candidate_set(
+                        current_order, query_input->rest_class_constraint,
+                        query_input->exclude_transition_clips);
+                decision_input.order_deferral_available =
+                    incumbent_reaches_challenger_order || candidate_has_current_order;
+                // Mechanism 2 (design D3): the accepted target phase must hold
+                // the incumbent's order through the published blend window;
+                // otherwise (opposed or about to invert) re-time to the take's
+                // nearest order-stable same-order phase.
+                const int32_t hold_poses = static_cast<int32_t>(
+                    std::lround(static_cast<double>(mm_selection::ORDER_STABLE_WINDOW_SECONDS) *
+                        static_cast<double>(animation_library->get_sampling_rate())));
+                if (challenger_order == current_order) {
+                    decision_input.order_target_inverts = !animation_library->pose_order_stable(
+                        query_output.matched_pose_index, current_order, hold_poses);
+                }
+                if (decision_input.order_opposed || decision_input.order_target_inverts) {
+                    float candidate_time = 0.0f;
+                    if (animation_library->find_order_stable_time(
+                            query_output.matched_pose_index, current_order, hold_poses,
+                            candidate_time)) {
+                        decision_input.order_retime_available = true;
+                        order_retimed_time = candidate_time;
+                    }
+                }
+            }
+        }
+    }
+
     const mm_selection::DecisionResult decision = mm_selection::decide(decision_input);
     _class_change_dwell_count = decision.dwell_count;
     _deferred_command_flip = decision.deferred_command_flip;
@@ -220,7 +308,8 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     // Play selected animation
     if (decision.decision != mm_selection::Decision::Keep) {
         const String animation_match = query_output.animation_match;
-        const float time_match = query_output.time_match;
+        const float time_match = decision.retime_target_order ? order_retimed_time
+                                                              : query_output.time_match;
         if (!p_test_only) {
             // Fork change (a): the pose gap at this switch selects the fade
             // length. The gap is the L2 distance over the bone-data feature
