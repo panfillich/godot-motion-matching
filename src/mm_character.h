@@ -164,6 +164,17 @@ private:
     int64_t _raw_pose_updates{0};
     int64_t _query_pose_updates{0};
     int32_t _root_bone_idx{-1};
+    // Raw-snapshot local-pose FK staging scratch (fix-raw-pose-root-offset-leak
+    // review round 1: the doctested policy unit is the single implementation):
+    // local pos/rot and parent indices staged from the live skeleton, plus the
+    // composed global outputs, committed to `_raw_skeleton_state` only on a
+    // successful build (a refused build is a true no-op). Resized once per
+    // skeleton, no per-tick allocation.
+    std::vector<double> _raw_local_pos;
+    std::vector<double> _raw_local_rot;
+    std::vector<int32_t> _raw_parent_indices;
+    std::vector<double> _raw_global_pos;
+    std::vector<double> _raw_global_rot;
 
     // Inertialization filter-point state (pose-pipeline-stage-order): record ==
     // apply at the point between the layer and constraint stages. Fixed-size
