@@ -1,5 +1,7 @@
 #include "mm_feature.h"
 
+#include "standard_normalization.h"
+
 MMFeature::MMFeature() {
 }
 
@@ -101,9 +103,16 @@ void MMFeature::_normalize_standard(float* p_data) const {
         ERR_PRINT_ONCE("Invalid data provided in _normalize_standard.");
         return;
     }
-    for (int64_t i = 0; i < get_dimension_count(); ++i) {
-        p_data[i] = (p_data[i] - means[i]) / (std_devs[i] + KINDA_SMALL_NUMBER);
-    }
+    // KI_0054 (design D1): a dimension whose baked std_dev is at/below the
+    // shared epsilon is a constant channel and normalises to 0; every other
+    // dimension keeps the historical affine standardisation byte for byte. The
+    // rule lives in the doctested engine-free unit `standard_normalization.h`.
+    mm_normalize::normalize_standard(
+        p_data,
+        means.ptr(),
+        std_devs.ptr(),
+        get_dimension_count(),
+        KINDA_SMALL_NUMBER);
 }
 
 void MMFeature::_denormalize_standard(float* p_data) const {

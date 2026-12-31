@@ -4,6 +4,7 @@
 
 #include <godot_cpp/core/math.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -54,16 +55,40 @@ std::vector<TrajectoryPoint> build_future(const CapsuleState& p_state, const Pol
     TrajectoryPoint current;
     current.position = position;
     current.velocity = velocity;
-    current.facing = static_cast<float>(p_state.body_yaw);
+    // Aim-lock keeps the historical frozen facing; orient predicts the turn the
+    // authority will perform on the predicted velocity (see the loop below).
+    double facing = p_state.body_yaw;
+    current.facing = static_cast<float>(facing);
     current.on_floor = true;
     points.push_back(current);
+    const bool orient = p_state.rotation_mode == ROTATION_ORIENT_TO_MOVEMENT;
     for (int index = 0; index < HORIZON_POINTS; ++index) {
         velocity = _move_toward(velocity, target, step_delta);
         position += velocity * HORIZON_DELTA_TIME;
+        if (orient) {
+            // Mirror `PlayerLocomotionController._update_body_yaw` on the
+            // predicted velocity: hold below the rest speed or at zero intent,
+            // else rotate toward the velocity yaw at the speed-dependent rate.
+            // The prediction is intent-based, like the trajectory itself: it
+            // never models collision-resolved velocity (the query never
+            // predicted collisions).
+            const double speed = static_cast<double>(_flat(velocity).length());
+            if (speed > p_params.orient_rest_speed && target.length_squared() > 0.0) {
+                const double velocity_yaw =
+                    std::atan2(static_cast<double>(-velocity.x), static_cast<double>(-velocity.z));
+                const double t = std::clamp(
+                    speed / p_params.orient_turn_rate_reference_speed, 0.0, 1.0);
+                const double rate = p_params.orient_turn_rate_low_speed +
+                    (p_params.orient_turn_rate_high_speed - p_params.orient_turn_rate_low_speed) * t;
+                const double max_step = rate * static_cast<double>(HORIZON_DELTA_TIME);
+                const double diff = _wrap_angle(velocity_yaw - facing);
+                facing += std::clamp(diff, -max_step, max_step);
+            }
+        }
         TrajectoryPoint point;
         point.position = position;
         point.velocity = velocity;
-        point.facing = static_cast<float>(p_state.body_yaw);
+        point.facing = static_cast<float>(facing);
         point.on_floor = true;
         points.push_back(point);
     }
@@ -140,6 +165,16 @@ bool is_pure_tier_change(Vector3 p_previous, Vector3 p_current, bool p_has_previ
 
 bool is_steady_phase_lock(bool p_intent_moving, bool p_handoff_bias, bool p_tier_change_bias) {
     return p_intent_moving && !p_handoff_bias && !p_tier_change_bias;
+}
+
+bool reopen_handoff(
+    bool p_started,
+    bool p_tier_changed,
+    bool p_sector_changed,
+    bool p_is_moving,
+    int p_rotation_mode) {
+    return p_started || (p_tier_changed && !p_sector_changed) ||
+           (p_rotation_mode == ROTATION_ORIENT_TO_MOVEMENT && p_sector_changed && p_is_moving);
 }
 
 void OffsetState::reset() {

@@ -629,6 +629,10 @@ TEST_CASE("PolicyParams defaults equal the published constants") {
     CHECK(params.turn_in_place_aim_rate_deg == mm_driver::TURN_IN_PLACE_AIM_RATE_DEG);
     CHECK(params.acceleration == mm_driver::ACCELERATION);
     CHECK(params.deceleration == mm_driver::DECELERATION);
+    CHECK(params.orient_rest_speed == mm_driver::ORIENT_REST_SPEED);
+    CHECK(params.orient_turn_rate_low_speed == mm_driver::ORIENT_TURN_RATE_LOW_SPEED);
+    CHECK(params.orient_turn_rate_high_speed == mm_driver::ORIENT_TURN_RATE_HIGH_SPEED);
+    CHECK(params.orient_turn_rate_reference_speed == mm_driver::ORIENT_TURN_RATE_REFERENCE_SPEED);
 }
 
 TEST_CASE("half the configured query rate fires half the queries over the same tick script") {
@@ -734,4 +738,204 @@ TEST_CASE("a configured turn-in-place aim rate flips the turn-in-place gate") {
     };
     CHECK_FALSE(turn_in_place_for(mm_driver::TURN_IN_PLACE_AIM_RATE_DEG));
     CHECK(turn_in_place_for(10.0));
+}
+
+// Orient future-facing prediction (change `fix-orient-mode-selection-and-sector-speed`,
+// design D3): `build_future` predicts the authority's orient turn model on the
+// predicted velocity; `aim_lock` keeps the frozen facing unchanged.
+
+namespace {
+mm_driver::CapsuleState orient_state(
+    Vector3 p_velocity, Vector3 p_target, double p_body_yaw = 0.0) {
+    mm_driver::CapsuleState state;
+    state.rotation_mode = mm_driver::ROTATION_ORIENT_TO_MOVEMENT;
+    state.body_yaw = p_body_yaw;
+    state.velocity = p_velocity;
+    state.target_velocity = p_target;
+    state.intent_zero = p_target.length_squared() <= 0.f;
+    return state;
+}
+} // namespace
+
+TEST_CASE("orient prediction rotates toward the velocity at the speed-dependent rate") {
+    // body_yaw 0, velocity +Z (world yaw PI), walk speed 2.2 m/s: the turn rate
+    // is lerp(540, 180, 2.2 / 7) deg/s and each 0.125 s point advances by that
+    // rate * 0.125, clamped to the remaining angle so the tail converges to PI.
+    const mm_driver::CapsuleState walk = orient_state(Vector3(0.f, 0.f, 2.2f), Vector3(0.f, 0.f, 2.2f));
+    const std::vector<mm_driver::TrajectoryPoint> walk_future =
+        mm_driver::build_future(walk, mm_driver::PolicyParams());
+    REQUIRE(walk_future.size() == static_cast<size_t>(mm_driver::HORIZON_POINTS) + 1);
+    CHECK(walk_future[0].facing == doctest::Approx(0.f));
+    const double walk_rate = 540.0 + (180.0 - 540.0) * (2.2 / 7.0);
+    const float walk_step = static_cast<float>(walk_rate * Math_PI / 180.0 * 0.125);
+    // atan2(-0.0, -2.2) is -PI, so the turn goes the other way round the circle.
+    CHECK(walk_future[1].facing == doctest::Approx(-walk_step).epsilon(1e-5));
+    CHECK(walk_future[2].facing == doctest::Approx(-2.f * walk_step).epsilon(1e-5));
+    CHECK(walk_future[3].facing == doctest::Approx(-3.f * walk_step).epsilon(1e-5));
+    // Point 4 clamps to the remaining angle: the facing lands on -PI and holds.
+    CHECK(walk_future[4].facing == doctest::Approx(-static_cast<float>(Math_PI)).epsilon(1e-5));
+    CHECK(walk_future.back().facing == doctest::Approx(-static_cast<float>(Math_PI)).epsilon(1e-5));
+
+    // Sprint speed 7.7 m/s: t clamps to 1, so the rate is the low-speed end
+    // 180 deg/s -> 22.5 deg = PI / 8 rad per 0.125 s step.
+    const mm_driver::CapsuleState sprint = orient_state(Vector3(0.f, 0.f, 7.7f), Vector3(0.f, 0.f, 7.7f));
+    const std::vector<mm_driver::TrajectoryPoint> sprint_future =
+        mm_driver::build_future(sprint, mm_driver::PolicyParams());
+    CHECK(sprint_future[0].facing == doctest::Approx(0.f));
+    CHECK(sprint_future[1].facing == doctest::Approx(-static_cast<float>(Math_PI / 8.0)).epsilon(1e-5));
+    CHECK(sprint_future[2].facing == doctest::Approx(-static_cast<float>(Math_PI / 4.0)).epsilon(1e-5));
+    // Slower than walk: rate rises toward 540 deg/s (67.5 deg = 3 * PI / 8).
+    const mm_driver::CapsuleState slow = orient_state(Vector3(0.f, 0.f, 0.2f), Vector3(0.f, 0.f, 0.2f));
+    const std::vector<mm_driver::TrajectoryPoint> slow_future =
+        mm_driver::build_future(slow, mm_driver::PolicyParams());
+    const double slow_rate = 540.0 + (180.0 - 540.0) * (0.2 / 7.0);
+    const float slow_step = static_cast<float>(slow_rate * Math_PI / 180.0 * 0.125);
+    CHECK(slow_future[1].facing == doctest::Approx(-slow_step).epsilon(1e-5));
+}
+
+TEST_CASE("orient prediction holds the last facing below the rest speed or at zero intent") {
+    mm_driver::PolicyParams params;
+    // Velocity below the rest speed: every future facing holds the current yaw.
+    const mm_driver::CapsuleState resting = orient_state(
+        Vector3(0.f, 0.f, 0.04f), Vector3(0.f, 0.f, 0.04f), 0.7);
+    REQUIRE(0.04f <= params.orient_rest_speed);
+    const std::vector<mm_driver::TrajectoryPoint> resting_future =
+        mm_driver::build_future(resting, params);
+    for (const mm_driver::TrajectoryPoint& point : resting_future) {
+        CHECK(point.facing == doctest::Approx(0.7f));
+    }
+    // Zero target (braking): the facing holds even while the speed is high.
+    const mm_driver::CapsuleState braking = orient_state(Vector3(0.f, 0.f, 2.2f), Vector3(), 0.7);
+    const std::vector<mm_driver::TrajectoryPoint> braking_future =
+        mm_driver::build_future(braking, params);
+    for (const mm_driver::TrajectoryPoint& point : braking_future) {
+        CHECK(point.facing == doctest::Approx(0.7f));
+    }
+}
+
+TEST_CASE("orient prediction wraps across the yaw seam") {
+    // body_yaw +3.0 and velocity yaw -3.0 are 0.283 rad apart across the seam,
+    // not 6.0 rad: the first step lands on the velocity yaw.
+    const double velocity_yaw = -3.0;
+    const float speed = 0.1f;
+    const Vector3 velocity(
+        static_cast<float>(-std::sin(velocity_yaw) * speed),
+        0.f,
+        static_cast<float>(-std::cos(velocity_yaw) * speed));
+    const mm_driver::CapsuleState state = orient_state(velocity, velocity, 3.0);
+    const std::vector<mm_driver::TrajectoryPoint> future =
+        mm_driver::build_future(state, mm_driver::PolicyParams());
+    // The authority adds the clamped shortest difference without re-wrapping
+    // the accumulated yaw, so the converged value is -3 + 2*PI (equivalent to
+    // the velocity yaw, not the long 6.0 rad way around).
+    const float converged = static_cast<float>(3.0 + (2.0 * Math_PI - 6.0));
+    CHECK(future[0].facing == doctest::Approx(3.0f));
+    CHECK(future[1].facing == doctest::Approx(converged).epsilon(1e-5));
+    CHECK(future.back().facing == doctest::Approx(converged).epsilon(1e-5));
+    const double seam_diff = std::remainder(
+        static_cast<double>(future.back().facing) - velocity_yaw, 2.0 * Math_PI);
+    CHECK(std::abs(seam_diff) < 1e-4);
+}
+
+TEST_CASE("aim_lock future facing stays frozen at body_yaw") {
+    mm_driver::CapsuleState state = orient_state(
+        Vector3(0.f, 0.f, 2.2f), Vector3(0.f, 0.f, 2.2f), 0.7);
+    state.rotation_mode = mm_driver::ROTATION_AIM_LOCK;
+    const std::vector<mm_driver::TrajectoryPoint> future =
+        mm_driver::build_future(state, mm_driver::PolicyParams());
+    for (const mm_driver::TrajectoryPoint& point : future) {
+        CHECK(point.facing == doctest::Approx(0.7f));
+    }
+    // The orient path on the same state does move: the mode branch is live.
+    state.rotation_mode = mm_driver::ROTATION_ORIENT_TO_MOVEMENT;
+    const std::vector<mm_driver::TrajectoryPoint> orient_future =
+        mm_driver::build_future(state, mm_driver::PolicyParams());
+    CHECK(orient_future[1].facing != doctest::Approx(0.7f));
+}
+
+TEST_CASE("orient prediction reads the PolicyParams orient fields") {
+    mm_driver::CapsuleState walk = orient_state(
+        Vector3(0.f, 0.f, 2.2f), Vector3(0.f, 0.f, 2.2f));
+    mm_driver::PolicyParams params;
+    // Raising the rest speed above the walk speed holds the facing.
+    params.orient_rest_speed = 2.5;
+    const std::vector<mm_driver::TrajectoryPoint> held =
+        mm_driver::build_future(walk, params);
+    for (const mm_driver::TrajectoryPoint& point : held) {
+        CHECK(point.facing == doctest::Approx(0.f));
+    }
+    // Pinning both rates at 360 deg/s gives 45 deg = PI / 4 per step.
+    mm_driver::PolicyParams pinned;
+    pinned.orient_turn_rate_low_speed = 360.0 * Math_PI / 180.0;
+    pinned.orient_turn_rate_high_speed = 360.0 * Math_PI / 180.0;
+    const std::vector<mm_driver::TrajectoryPoint> pinned_future =
+        mm_driver::build_future(walk, pinned);
+    CHECK(pinned_future[1].facing == doctest::Approx(-static_cast<float>(Math_PI / 4.0)).epsilon(1e-5));
+    // Moving the reference speed changes the interpolation weight.
+    mm_driver::PolicyParams slower_reference;
+    slower_reference.orient_turn_rate_reference_speed = 4.4;
+    const std::vector<mm_driver::TrajectoryPoint> slower_future =
+        mm_driver::build_future(walk, slower_reference);
+    const double t = 2.2 / 4.4;
+    const float expected = static_cast<float>(
+        (540.0 + (180.0 - 540.0) * t) * Math_PI / 180.0 * 0.125);
+    CHECK(slower_future[1].facing == doctest::Approx(-expected).epsilon(1e-5));
+}
+
+TEST_CASE("reopen_handoff truth table") {
+    struct Row {
+        bool started;
+        bool tier_changed;
+        bool sector_changed;
+        bool is_moving;
+        int mode;
+        bool expected;
+    };
+    const Row rows[] = {
+        {true, false, false, false, mm_driver::ROTATION_AIM_LOCK, true},
+        {true, false, false, false, mm_driver::ROTATION_ORIENT_TO_MOVEMENT, true},
+        {false, true, false, true, mm_driver::ROTATION_AIM_LOCK, true},
+        {false, true, false, true, mm_driver::ROTATION_ORIENT_TO_MOVEMENT, true},
+        {false, false, true, true, mm_driver::ROTATION_ORIENT_TO_MOVEMENT, true},
+        {false, false, true, true, mm_driver::ROTATION_AIM_LOCK, false},
+        {false, false, true, false, mm_driver::ROTATION_ORIENT_TO_MOVEMENT, false},
+        {false, false, false, true, mm_driver::ROTATION_ORIENT_TO_MOVEMENT, false},
+        {false, true, true, true, mm_driver::ROTATION_AIM_LOCK, false},
+        {false, true, true, true, mm_driver::ROTATION_ORIENT_TO_MOVEMENT, true},
+        {false, false, false, false, mm_driver::ROTATION_AIM_LOCK, false},
+        {false, false, false, false, mm_driver::ROTATION_ORIENT_TO_MOVEMENT, false},
+    };
+    for (const Row& row : rows) {
+        // doctest's CAPTURE macro is single-argument (multi-argument use is a hard
+        // GCC/MinGW compile error), so capture each row field separately.
+        CAPTURE(row.started);
+        CAPTURE(row.tier_changed);
+        CAPTURE(row.sector_changed);
+        CAPTURE(row.is_moving);
+        CAPTURE(row.mode);
+        CHECK(mm_driver::reopen_handoff(
+                  row.started,
+                  row.tier_changed,
+                  row.sector_changed,
+                  row.is_moving,
+                  row.mode) == row.expected);
+    }
+}
+
+TEST_CASE("aim_lock golden rows keep the frozen future facing") {
+    Goldens goldens;
+    load_goldens(FIXTURE_PATH, goldens);
+    int checked = 0;
+    for (const Case& golden_case : goldens.cases) {
+        for (const Tick& tick : golden_case.ticks) {
+            if (tick.input.rotation_mode != mm_driver::ROTATION_AIM_LOCK || tick.future.empty()) {
+                continue;
+            }
+            for (const Point& point : tick.future) {
+                CHECK(point.facing == doctest::Approx(static_cast<float>(tick.input.body_yaw)));
+                ++checked;
+            }
+        }
+    }
+    CHECK(checked > 0);
 }

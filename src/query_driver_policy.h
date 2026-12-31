@@ -16,6 +16,7 @@
 
 #include "intent_delta.h"
 
+#include <godot_cpp/core/math.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 
 #include <array>
@@ -42,6 +43,15 @@ constexpr double TURN_IN_PLACE_AIM_RATE_DEG = 30.0;
 // Movement profile (was `PlayerLocomotionController.ACCELERATION/DECELERATION`).
 constexpr double ACCELERATION = 6.0;
 constexpr double DECELERATION = 8.0;
+
+// Orient future-facing prediction (change `fix-orient-mode-selection-and-sector-speed`,
+// design D3). Mirrors `PlayerLocomotionController.ORIENT_*`: the controller is the
+// single source of truth for the authority turn model, and the doctests pin this
+// mirror (the same two-place coupling as ACCELERATION/DECELERATION).
+constexpr double ORIENT_REST_SPEED = 0.05;
+constexpr double ORIENT_TURN_RATE_LOW_SPEED = 540.0 * Math_PI / 180.0;
+constexpr double ORIENT_TURN_RATE_HIGH_SPEED = 180.0 * Math_PI / 180.0;
+constexpr double ORIENT_TURN_RATE_REFERENCE_SPEED = 7.0;
 
 // Intent tier/sector predicates (were `MotionMatchingBridge` statics).
 constexpr double INTENT_START_STOP_EPSILON = 0.05;
@@ -76,6 +86,13 @@ struct PolicyParams {
     double turn_in_place_aim_rate_deg = TURN_IN_PLACE_AIM_RATE_DEG;
     double acceleration = ACCELERATION;
     double deceleration = DECELERATION;
+    // Orient future-facing prediction fields: constant defaults mirroring the
+    // controller model; no new driver exports (the controller constants are not
+    // scene-authorable, so the driver never overrides them).
+    double orient_rest_speed = ORIENT_REST_SPEED;
+    double orient_turn_rate_low_speed = ORIENT_TURN_RATE_LOW_SPEED;
+    double orient_turn_rate_high_speed = ORIENT_TURN_RATE_HIGH_SPEED;
+    double orient_turn_rate_reference_speed = ORIENT_TURN_RATE_REFERENCE_SPEED;
 };
 
 struct CapsuleState {
@@ -144,6 +161,16 @@ bool is_pure_tier_change(Vector3 p_previous, Vector3 p_current, bool p_has_previ
 
 // True while a steady moving class owns the pose (no handoff, no tier window).
 bool is_steady_phase_lock(bool p_intent_moving, bool p_handoff_bias, bool p_tier_change_bias);
+
+// Start-handoff reopen predicate (prior KI-023 A->W guard plus the orient
+// body-frame sector admission, design D4): starts and pure tier changes reopen
+// in both modes; a moving sector change reopens only in `orient_to_movement`.
+bool reopen_handoff(
+    bool p_started,
+    bool p_tier_changed,
+    bool p_sector_changed,
+    bool p_is_moving,
+    int p_rotation_mode);
 
 // Presentation-only visual-root offset (design D8). Bounded by the shipped
 // translation radius and yaw limit, integrated from the read-only root-motion

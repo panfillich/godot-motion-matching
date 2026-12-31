@@ -5,6 +5,7 @@
 #include "inertialization_policy.h"
 #include "intent_delta.h"
 #include "mm_query.h"
+#include "query_driver_policy.h"
 #include "selection_decision.h"
 
 #include <godot_cpp/classes/animation.hpp>
@@ -118,15 +119,22 @@ PackedFloat32Array MMAnimationNode::_process_animation_node(const PackedFloat64A
     const bool intent_changed = intent_delta.changed;
     // Reopen the handoff window on a start-from-rest or a pure tier (speed)
     // change, so the move-handoff pose demotion can promote to the new tier's
-    // class (walk -> run). A sector change while moving must NOT reopen it:
-    // A -> W replayed the forward `start` take and over-rotated the body.
+    // class (walk -> run). A sector change while moving must NOT reopen it in
+    // aim_lock: A -> W replayed the forward `start` take and over-rotated the
+    // body. In orient_to_movement the body turns toward the new velocity, so a
+    // moving sector change reopens the handoff to admit the registered OneShot
+    // turn takes (design D4; mode-scoped, the aim_lock guard stays verbatim).
     const Vector3 intent_local = _intent_local_velocity(query_input);
     const bool is_moving = intent_local.length() > mm_intent::START_STOP_EPSILON;
     _query_intent_velocity = intent_local;
     _has_query_intent = true;
 
-    const bool reopen_handoff = intent_delta.started ||
-        (intent_delta.tier_changed && !intent_delta.sector_changed);
+    const bool reopen_handoff = mm_driver::reopen_handoff(
+        intent_delta.started,
+        intent_delta.tier_changed,
+        intent_delta.sector_changed,
+        is_moving,
+        query_input->rotation_mode);
     if (reopen_handoff || !is_moving) {
         _steady_intent_time = 0.0;
     }

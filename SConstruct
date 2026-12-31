@@ -106,6 +106,7 @@ test_objects = [
     test_env.Object("bin/tests/obj/query_driver_policy_test", "tests/query_driver_policy_test.cpp"),
     test_env.Object("bin/tests/obj/query_diagnostics_test", "tests/query_diagnostics_test.cpp"),
     test_env.Object("bin/tests/obj/raw_pose_normalization_test", "tests/raw_pose_normalization_test.cpp"),
+    test_env.Object("bin/tests/obj/mm_feature_test", "tests/mm_feature_test.cpp"),
 ]
 test_program = test_env.Program("bin/tests/mm_tests", test_objects)
 test_run = test_env.Command("bin/tests/mm_tests.passed", test_program, test_program[0].abspath)

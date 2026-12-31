@@ -457,6 +457,7 @@ void MMQueryDriver::_submit_query(const mm_driver::QueryResult& p_result) {
     query_input->rest_class_constraint = p_result.idle_bias;
     query_input->command_flip = _policy.command_flip();
     query_input->reset_phase_carry = _teleport_this_tick;
+    query_input->rotation_mode = p_result.rotation_mode;
     // The pose feature reads the raw mixer-output snapshot (KI-043), sampled by
     // the character before any presentation modifier writes the skeleton. Proxy
     // mode samples its own skeleton: no body and no modifiers exist there.

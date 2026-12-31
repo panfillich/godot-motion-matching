@@ -67,6 +67,11 @@ public:
     // Teleport/respawn reset request (transition-authority, D1): clears the
     // presentation matcher's carry history without touching gameplay state.
     bool reset_phase_carry = false;
+    // Body orientation model of the authoritative capsule this tick
+    // (mm_driver::RotationMode values: 0 orient_to_movement, 1 aim_lock).
+    // Stamped by the driver from the policy result; the node uses it to scope
+    // the orient handoff reopen and never feeds it back to gameplay.
+    int rotation_mode = 0;
     std::function<void(const MMQueryOutput&)> on_query_result;
 
     bool is_valid() const {
